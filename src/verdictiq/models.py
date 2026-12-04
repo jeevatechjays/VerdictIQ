@@ -125,7 +125,7 @@ class RuleResult(BaseModel):
     rule_id: str
     template: str
     description: str
-    status: Literal["pass", "fail", "cannot_check"]
+    status: Literal["pass", "fail", "cannot_check", "needs_review"]
     expected: Any = None
     actual: Any = None
     difference: float | None = None

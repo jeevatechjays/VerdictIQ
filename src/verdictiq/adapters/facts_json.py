@@ -43,6 +43,16 @@ PACK_CASE_DIRS: dict[str, Path] = {
     "freight_ratecard": REPO_ROOT / "data" / "cases" / "freight",
 }
 
+# Case suites per pack, in listing order. "golden" = the seeded synthetic set; "qa" = the independent
+# QA suite (hand-written, expectations set before running). "all" = every suite, golden first.
+PACK_SUITES: dict[str, dict[str, Path]] = {
+    "freight_ratecard": {
+        "golden": REPO_ROOT / "data" / "cases" / "freight",
+        "qa": REPO_ROOT / "data" / "cases" / "freight_qa",
+    },
+}
+SUITES = ("golden", "qa", "all")
+
 M = TypeVar("M", bound=BaseModel)
 
 
@@ -192,12 +202,26 @@ def facts(bundle: CaseBundle) -> list[Fact]:
     return out
 
 
-def list_cases(pack_id: str) -> list[Path]:
-    """Sorted case folders for a pack (folders containing invoice.json)."""
-    try:
-        base = PACK_CASE_DIRS[pack_id]
-    except KeyError as exc:
-        raise CaseLoadError(f"unknown pack '{pack_id}' (known: {sorted(PACK_CASE_DIRS)})") from exc
+def _case_dirs(base: Path) -> list[Path]:
     if not base.is_dir():
         return []
     return sorted(p for p in base.iterdir() if p.is_dir() and (p / "invoice.json").is_file())
+
+
+def list_cases(pack_id: str, suite: str = "all") -> list[Path]:
+    """Sorted case folders for a pack (folders containing invoice.json).
+
+    ``suite``: "golden" (data/cases/freight), "qa" (data/cases/freight_qa) or "all" (golden first,
+    then qa). Unknown suite -> ValueError; unknown pack -> CaseLoadError.
+    """
+    if suite not in SUITES:
+        raise ValueError(f"unknown suite '{suite}' (known: {', '.join(SUITES)})")
+    if pack_id not in PACK_CASE_DIRS:
+        raise CaseLoadError(f"unknown pack '{pack_id}' (known: {sorted(PACK_CASE_DIRS)})")
+    suites = PACK_SUITES.get(pack_id, {"golden": PACK_CASE_DIRS[pack_id]})
+    names = list(suites) if suite == "all" else [suite]
+    out: list[Path] = []
+    for name in names:
+        if name in suites:
+            out += _case_dirs(suites[name])
+    return out

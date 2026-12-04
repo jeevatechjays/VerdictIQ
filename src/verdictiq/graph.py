@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ class GraphState(TypedDict, total=False):
     verdict: Verdict
     failed_rules: list[str]
     overcharge: float
+    potential_overcharge: float
     evidence: list[Evidence]
     explanation: str
     explanation_source: str  # "llm" | "template"
@@ -101,62 +103,121 @@ def make_investigate(pack: Pack, llm: BaseLLM, tracer: Tracer) -> Callable[[Grap
 
     def investigate(state: GraphState) -> dict:
         inv = Investigator(state["bundle"], state["contract"], tol, llm, tracer)
-        out = [inv.investigate(r) for r in failed(state["rule_results"]) if r.investigable]
+        todo = [r for r in failed(state["rule_results"]) if r.investigable]
+        # One investigation per invoice line: R1 (base) and R8 (rate in force) failing on the same line ask the
+        # same question. Prefer R8 when it failed (it already applies precedence).
+        by_line: dict[tuple[str, str | None], list[RuleResult]] = {}
+        for r in todo:
+            by_line.setdefault((r.template, r.line_id), []).append(r)
+        out: list[Investigation] = []
+        for group in by_line.values():
+            lead = sorted(group, key=lambda r: r.rule_id != "R8")[0]
+            result = inv.investigate(lead)
+            out.append(result)
+            out.extend(result.model_copy(update={"rule_id": r.rule_id}) for r in group if r is not lead)
         return {"investigations": out}
     return investigate
 
 
 def verdict(state: GraphState) -> dict:
+    """Combine rule results and investigations. Code decides; the LLM never does.
+
+    Policy: unexplained fail -> MISMATCH; else needs_review/conflict/LLM error -> NEEDS_REVIEW;
+    else any cannot_check (e.g. a line not in the contract) -> CANNOT_CHECK; else explained -> PASS_EXPLAINED; else PASS.
+    """
     if state.get("contract") is None:
-        return {"verdict": Verdict.CANNOT_CHECK, "failed_rules": [], "overcharge": 0.0,
+        return {"verdict": Verdict.CANNOT_CHECK, "failed_rules": [], "overcharge": 0.0, "potential_overcharge": 0.0,
                 "evidence": [Evidence(doc_id=state["bundle"].invoice.doc_id, field="vendor",
                                       text=state.get("connect_note", "no contract"))]}
     results = state.get("rule_results", [])
-    bad = failed(results)
     inv_by_key = {(i.rule_id, i.line_id): i for i in state.get("investigations", [])}
     evidence: list[Evidence] = []
-    hard_fail, conflict, overcharge = False, False, 0.0
-    for r in bad:
+    hard_fail, review, explained = False, False, False
+    over_by_line: dict[str | None, float] = {}
+    potential: dict[str | None, float] = {}
+    for r in results:
+        if r.status == "pass":
+            continue
         evidence.extend(r.evidence)
+        if r.status == "needs_review":
+            review = True
+            continue
+        if r.status != "fail":
+            continue
         inv = inv_by_key.get((r.rule_id, r.line_id))
         if inv:
             for s in inv.steps:
                 evidence.extend(s.evidence)
         res = inv.resolution if inv else "unexplained"
+        diff = inv.remaining_overcharge if inv and res == "unexplained" else (r.difference or 0.0)
         if res == "explained":
-            continue
-        if res in ("conflict", "error"):
-            conflict = True
-            continue
-        hard_fail = True
-        if r.template == "compare":
-            overcharge += inv.remaining_overcharge if inv else (r.difference or 0.0)
-    if any(r.status == "cannot_check" for r in results) and not bad:
-        v = Verdict.CANNOT_CHECK
-    elif hard_fail:
+            explained = True
+        elif res in ("conflict", "error"):
+            review = True
+            if r.template == "compare" and math.isfinite(diff):
+                potential[r.line_id] = max(potential.get(r.line_id, 0.0), diff)
+        else:
+            hard_fail = True
+            if r.template == "compare" and math.isfinite(diff):
+                over_by_line[r.line_id] = max(over_by_line.get(r.line_id, 0.0), diff)  # R1 and R8 overlap per line
+    if hard_fail:
         v = Verdict.MISMATCH
-    elif conflict:
+    elif review:
         v = Verdict.NEEDS_REVIEW
-    elif bad:
+    elif any(r.status == "cannot_check" for r in results):
+        v = Verdict.CANNOT_CHECK
+    elif explained:
         v = Verdict.PASS_EXPLAINED
     else:
         v = Verdict.PASS
-    return {"verdict": v, "failed_rules": sorted({r.rule_id for r in bad}),
-            "overcharge": round(overcharge, 2) if v == Verdict.MISMATCH else 0.0, "evidence": evidence}
+    flagged = sorted({r.rule_id for r in results if r.status in ("fail", "needs_review")})
+    return {"verdict": v, "failed_rules": flagged,
+            "overcharge": round(sum(over_by_line.values()), 2) if v == Verdict.MISMATCH else 0.0,
+            "potential_overcharge": round(sum(potential.values()), 2) if v == Verdict.NEEDS_REVIEW else 0.0,
+            "evidence": evidence}
 
 
 def template_explanation(state: GraphState) -> str:
     v: Verdict = state["verdict"]
     inv = state["bundle"].invoice
-    head = f"Invoice {inv.invoice_number} from {inv.vendor}: {v.value}."
-    if v == Verdict.CANNOT_CHECK:
-        return f"{head} {state.get('connect_note', 'Required data is missing')}; no rules could be checked."
+    results = state.get("rule_results", [])
+    head = f"Invoice {inv.invoice_number}: {v.value}."
+    if state.get("contract") is None:
+        return f"{head} {state.get('connect_note', 'Required data is missing')}, so no rules could be checked."
     if v == Verdict.PASS:
-        return f"{head} All {len(state.get('rule_results', []))} checks passed against contract {state['contract'].contract_number}."
-    lines = [f"{r.rule_id} {r.description}: {r.calculation}" for r in failed(state.get("rule_results", []))]
-    invs = [f"Investigation: {i.summary}" for i in state.get("investigations", [])]
-    tail = f" Estimated overcharge {state.get('overcharge', 0.0):.2f}." if v == Verdict.MISMATCH and state.get("overcharge") else ""
-    return " ".join([head, *lines, *invs]) + tail
+        return f"{head} All {len(results)} checks passed against contract {state['contract'].contract_number}."
+    parts = [head]
+    for r in results:
+        if r.status in ("fail", "needs_review"):
+            parts.append(f"{r.rule_id} ({r.description}): {r.calculation or r.status}.")
+    for r in results:
+        if r.status == "cannot_check":
+            parts.append(f"{r.rule_id} could not be checked"
+                         + (f" for line {r.line_id}" if r.line_id else "") + f": {r.calculation or 'data missing'}.")
+    for i in state.get("investigations", []):
+        if i.resolution == "error":
+            parts.append(f"Investigation of {i.rule_id}/{i.line_id} could not finish ({i.summary}); a person must review it.")
+        else:
+            parts.append(f"Investigation of {i.rule_id}/{i.line_id}: {i.summary}")
+    if v == Verdict.MISMATCH and state.get("overcharge"):
+        parts.append(f"Estimated overcharge {state['overcharge']:.2f}.")
+    if v == Verdict.NEEDS_REVIEW and state.get("potential_overcharge"):
+        parts.append(f"Potential overcharge pending review {state['potential_overcharge']:.2f}.")
+    return " ".join(p.strip() for p in parts)
+
+
+_POSITIVE = re.compile(r"\b(compliant|no issues?|all (checks|rules) pass|correctly billed|approved?|valid invoice|"
+                       r"nothing wrong|fully (matches|consistent))\b", re.I)
+_NEGATIVE = re.compile(r"\b(overcharg\w*|mismatch\w*|discrepanc\w*|violat\w*|not (compliant|allowed))\b", re.I)
+
+
+def consistent_with_verdict(text: str, v: Verdict) -> bool:
+    """The explanation must not contradict the code-decided verdict."""
+    if v in (Verdict.MISMATCH, Verdict.NEEDS_REVIEW, Verdict.CANNOT_CHECK):
+        return not _POSITIVE.search(text) or bool(_NEGATIVE.search(text))
+    if v == Verdict.PASS:
+        return not _NEGATIVE.search(text)
+    return True
 
 
 _NUM = re.compile(r"\d[\d,]*\.?\d*")
@@ -190,13 +251,15 @@ def make_report(llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
         fallback = template_explanation(state)
         inv = state["bundle"].invoice
         payload = {
-            "verdict": state["verdict"].value, "invoice_number": inv.invoice_number, "vendor": inv.vendor,
+            "verdict": state["verdict"].value, "invoice_number": inv.invoice_number,
             "contract": state["contract"].contract_number if state.get("contract") else None,
-            "failed_checks": [{"rule": r.rule_id, "description": r.description, "line": r.line_id,
-                               "calculation": r.calculation} for r in failed(state.get("rule_results", []))],
+            "flagged_checks": [{"rule": r.rule_id, "status": r.status, "description": r.description, "line": r.line_id,
+                                "calculation": r.calculation} for r in state.get("rule_results", [])
+                               if r.status != "pass"],
             "investigation": [{"rule": i.rule_id, "line": i.line_id, "resolution": i.resolution,
                                "findings": i.summary} for i in state.get("investigations", [])],
             "overcharge": state.get("overcharge", 0.0),
+            "potential_overcharge_pending_review": state.get("potential_overcharge", 0.0),
             "note": state.get("connect_note", ""),
         }
         evidence_text = json.dumps(payload, default=str)
@@ -210,7 +273,10 @@ def make_report(llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
         if not text or not numbers_grounded(text, evidence_text + " " + fallback):
             tracer.emit("decision", "report", "fallback_template", output="explanation had ungrounded numbers")
             return {"explanation": fallback, "explanation_source": "template"}
-        return {"explanation": text, "explanation_source": "llm"}
+        if not consistent_with_verdict(text, state["verdict"]):
+            tracer.emit("decision", "report", "fallback_template", output="explanation contradicted the verdict")
+            return {"explanation": fallback, "explanation_source": "template"}
+        return {"explanation": text, "explanation_source": "mock" if getattr(llm, "is_mock", False) else "llm"}
     return report
 
 
@@ -239,6 +305,8 @@ def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer):
 
 def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer) -> GraphState:
     tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name})
+    if hasattr(llm, "reset_budget"):
+        llm.reset_budget()  # per-invoice cap on LLM calls (VERDICTIQ_MAX_LLM_CALLS)
     graph = build_graph(pack, llm, tracer)
     try:
         final: GraphState = graph.invoke({"case_id": case_dir.name, "pack_id": pack.pack_id, "case_dir": str(case_dir)})

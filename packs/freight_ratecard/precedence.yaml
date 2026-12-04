@@ -1,6 +1,7 @@
 # How to pick the governing rate when a contract has amendments.
 # Source: rules.md - "A newer amendment replaces the original rate from its effective date."
-# Used by the investigation step (not by the base rule engine, which checks the original contract).
+# Implemented by src/verdictiq/rules/precedence.py; used by rule R8 and by the investigation step
+# (R1 still checks the original contract rate).
 amendment_order: latest_effective_date_wins
 only_effective_on_or_before_invoice_date: true   # amendments dated after the invoice do not apply
 same_date_conflict: needs_review                 # two amendments, same date, different rates -> human review

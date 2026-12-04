@@ -11,3 +11,6 @@ If the two disagree, fix the YAML and confirm it again.
 - Invoice must reference a contract number.
 - Vendor on the invoice must match the vendor on the contract.
 - A newer amendment replaces the original rate from its effective date.
+- The amended rate applies in both directions: if an amendment lowers the rate, billing the old (higher) rate is an overcharge.
+- Invoice currency must match the contract currency.
+- Invoice must have at least one valid line with non-negative finite rates and unique line ids (a negative quantity on a credit line is fine).

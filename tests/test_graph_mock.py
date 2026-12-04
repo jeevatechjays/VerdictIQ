@@ -16,6 +16,7 @@ from verdictiq.trace import Tracer, load_trace
 
 PACK = load_pack_by_id("freight_ratecard")
 CASES = list_cases("freight_ratecard")
+GOLDEN = list_cases("freight_ratecard", "golden")
 
 
 def _run(case_dir: Path, llm=None, tmp_path: Path | None = None):
@@ -25,7 +26,7 @@ def _run(case_dir: Path, llm=None, tmp_path: Path | None = None):
 
 
 def test_fifteen_cases_exist():
-    assert len(CASES) == 15
+    assert len(GOLDEN) == 15 and len(CASES) == 40
 
 
 @pytest.mark.parametrize("case_dir", CASES, ids=[c.name for c in CASES])

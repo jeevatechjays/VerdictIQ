@@ -12,7 +12,9 @@ from pydantic import BaseModel, Field
 
 from ..llm import BaseLLM, LLMError
 from ..models import CaseBundle, Contract, Evidence, InvestigationStep, InvoiceLine, RuleResult
-from ..rules.normalize import lane_key
+from ..rules.normalize import invoice_no
+from ..rules.precedence import effective_rate
+from ..rules.normalize import company
 from ..trace import Tracer
 
 MAX_STEPS = 4
@@ -59,49 +61,51 @@ class Investigator:
         return next((ln for ln in self.bundle.invoice.lines if ln.line_id == line_id), None)
 
     def find_amendment(self, result: RuleResult, state: dict[str, Any]) -> InvestigationStep:
+        """Apply precedence (shared with rule R8): latest amendment effective on/before the invoice date wins."""
         line = self._line(result.line_id)
         inv_date = self.bundle.invoice.invoice_date
-        key = lane_key(line.lane, line.service) if line else ""
-        label = f"{line.lane} {line.service}" if line else "this lane"
-        relevant = [(a, r) for a in self.bundle.amendments if a.contract_number == self.contract.contract_number
-                    for r in a.rates if lane_key(r.lane, r.service) == key]
-        future = [a for a, _ in relevant if a.effective_date > inv_date]
-        applicable = [(a, r) for a, r in relevant if a.effective_date <= inv_date]
         step = InvestigationStep(step=0, rule_id=result.rule_id, line_id=result.line_id, action="find_amendment")
-        if not line or not applicable:
-            extra = f" ({len(future)} amendment(s) take effect after the invoice date and do not apply)" if future else ""
-            step.observation = f"No amendment for {label} effective on or before {inv_date}{extra}."
+        if not line:
+            step.observation = "No invoice line to check."
             return step
-        latest = max(a.effective_date for a, _ in applicable)
-        top = [(a, r) for a, r in applicable if a.effective_date == latest]
-        stale = sorted({a.amendment_number for a, _ in applicable if a.effective_date < latest})
-        rates = sorted({round(r.rate, 2) for _, r in top})
-        step.evidence = [Evidence(doc_id=a.doc_id, clause=f"{a.amendment_number} / {r.clause}",
-                                  text=f"{a.amendment_number} effective {a.effective_date}: {label} rate {r.rate:.2f}")
-                         for a, r in top]
-        if len(rates) > 1:
+        label = f"{line.lane} {line.service}"
+        eff = effective_rate(self.bundle, self.contract, line.lane, line.service, inv_date)
+        future = f" ({', '.join(eff.ignored_future)} take effect after the invoice date and do not apply)" if eff.ignored_future else ""
+        if eff.status in ("base", "not_found"):
+            step.observation = f"No amendment for {label} effective on or before {inv_date}{future}."
+            return step
+        if eff.status == "conflict":
             step.outcome = "conflict"
-            step.observation = (f"Conflict: {len(top)} amendments effective {latest} set different rates "
-                                f"{', '.join(f'{x:.2f}' for x in rates)} for {label}. Precedence cannot decide.")
+            step.evidence = [Evidence(doc_id=self.contract.doc_id, clause=", ".join(eff.conflicting_amendments),
+                                      text=f"{label}: same-date amendments set rates "
+                                           f"{', '.join(f'{x:.2f}' for x in eff.conflicting_rates)}")]
+            step.observation = (f"Conflict: amendments {', '.join(eff.conflicting_amendments)} effective "
+                                f"{eff.effective_date} set different rates "
+                                f"{', '.join(f'{x:.2f}' for x in eff.conflicting_rates)} for {label}. "
+                                f"Precedence cannot decide.")
             return step
-        rate = rates[0]
-        stale_txt = f" Older amendment(s) {', '.join(stale)} are superseded." if stale else ""
+        rate = float(eff.rate)
+        step.evidence = [Evidence(doc_id=eff.source_doc_id or "", clause=eff.clause,
+                                  text=f"{eff.amendment_number} effective {eff.effective_date}: {label} rate {rate:.2f}")]
+        stale = f" Older amendment(s) {', '.join(eff.superseded)} are superseded." if eff.superseded else ""
         if line.rate <= rate * (1 + self.tol / 100):
             step.outcome = "explained"
-            step.observation = (f"{top[0][0].amendment_number} (effective {latest}) sets {label} to {rate:.2f}; "
-                                f"billed {line.rate:.2f} is within it.{stale_txt}")
+            step.observation = (f"{eff.amendment_number} (effective {eff.effective_date}) sets {label} to {rate:.2f}; "
+                                f"billed {line.rate:.2f} is within it.{stale}{future}")
             state["remaining"] = 0.0
         else:
             remaining = round((line.rate - rate) * line.quantity, 2)
             state["remaining"] = remaining
-            step.observation = (f"{top[0][0].amendment_number} sets {label} to {rate:.2f} but billed {line.rate:.2f} "
-                                f"is still higher; remaining overcharge {remaining:.2f}.{stale_txt}")
+            step.observation = (f"{eff.amendment_number} (effective {eff.effective_date}) sets {label} to {rate:.2f} "
+                                f"but billed {line.rate:.2f} is higher; remaining overcharge {remaining:.2f}.{stale}{future}")
         return step
 
     def find_credit_note(self, result: RuleResult, state: dict[str, Any]) -> InvestigationStep:
         inv = self.bundle.invoice
         notes = [c for c in self.bundle.credit_notes
-                 if c.invoice_number == inv.invoice_number and (c.line_id in (None, result.line_id))]
+                 if invoice_no(c.invoice_number) == invoice_no(inv.invoice_number)
+                 and company(c.vendor) == company(inv.vendor)
+                 and (c.line_id in (None, result.line_id))]
         step = InvestigationStep(step=0, rule_id=result.rule_id, line_id=result.line_id, action="find_credit_note")
         needed = state.get("remaining", result.difference or 0.0)
         if not notes:
@@ -149,7 +153,7 @@ class Investigator:
                                                action="conclude", outcome="error", observation=f"LLM failed: {exc}"))
                 resolution = "error"
                 break
-            sig = decision.action + json.dumps(decision.args, sort_keys=True)
+            sig = decision.action  # actions take no meaningful args: repeating one is a loop
             if decision.action == "conclude":
                 steps.append(InvestigationStep(step=n, rule_id=result.rule_id, line_id=result.line_id,
                                                action="conclude", reason=decision.reason, outcome="concluded",
@@ -170,8 +174,10 @@ class Investigator:
                              output=f"[{step.outcome}] {step.observation}")
             if step.outcome == "conflict":
                 resolution = "conflict"
-            elif step.outcome == "explained" and resolution != "conflict":
+                break  # precedence cannot decide: no further action can resolve it
+            if step.outcome == "explained":
                 resolution = "explained"
+                break  # code-side stop: the failure is explained, no need for another model call
         remaining = 0.0 if resolution == "explained" else float(state.get("remaining") or 0.0)
         summary = "; ".join(s.observation for s in steps if s.action != "conclude") or "No investigation steps."
         return Investigation(rule_id=result.rule_id, line_id=result.line_id, resolution=resolution,
@@ -183,7 +189,7 @@ class Investigator:
             "failed_rule": {"rule_id": result.rule_id, "description": result.description, "line_id": result.line_id,
                             "expected": result.expected, "actual": result.actual, "difference": result.difference,
                             "calculation": result.calculation},
-            "invoice": {"number": inv.invoice_number, "date": str(inv.invoice_date), "vendor": inv.vendor},
+            "invoice": {"number": inv.invoice_number, "date": str(inv.invoice_date)},  # no free text: injection surface
             "contract": {"number": self.contract.contract_number,
                          "term": f"{self.contract.effective_from}..{self.contract.effective_to}"},
             "steps_taken": [{"action": s.action, "outcome": s.outcome, "observation": s.observation} for s in steps],

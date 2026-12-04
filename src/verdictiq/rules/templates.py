@@ -1,18 +1,21 @@
 """Deterministic rule templates. Each template turns one Rule + case data into RuleResults.
 
-No LLM here: plain Python comparisons only. Amendments are NOT applied by `compare`;
-the investigation step handles them later.
+No LLM here: plain Python comparisons only. `compare` with rate_source=base (R1) checks the
+original contract rate; amendments that explain an R1 failure are found by the investigation step.
+`compare` with rate_source=effective (R8) checks the rate in force via rules/precedence.py.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from verdictiq.models import (
     CaseBundle, Contract, Evidence, Invoice, InvoiceLine, RateLine, Rule, RuleResult,
 )
 from verdictiq.rules.normalize import company, invoice_no, lane_key, money
+from verdictiq.rules.precedence import EffectiveRate, effective_rate
 
-Status = Literal["pass", "fail", "cannot_check"]
+Status = Literal["pass", "fail", "cannot_check", "needs_review"]
 
 
 # --------------------------------------------------------------------------- helpers
@@ -71,20 +74,94 @@ class RuleTemplate:
 # --------------------------------------------------------------------------- compare
 
 class CompareTemplate(RuleTemplate):
-    """Billed rate per line must not exceed the base contract rate (+ tolerance_pct)."""
+    """Billed rate per line must not exceed the contract rate (+ tolerance_pct).
+
+    params.rate_source: "base" (default) compares against the original contract rate;
+    "effective" compares against the rate in force on the invoice date (latest applicable
+    amendment, see rules/precedence.py). Lines are "needs_review" when the invoice currency
+    differs from the contract currency (no numeric comparison across currencies).
+    """
     name = "compare"
     needs_contract = True
 
     def check(self, rule: Rule, bundle: CaseBundle, contract: Contract | None) -> list[RuleResult]:
         assert contract is not None
         tol_pct = float(rule.params.get("tolerance_pct", 0.0))
+        source = rule.params.get("rate_source", "base")
+        if source not in ("base", "effective"):
+            raise ValueError(f"compare: unknown rate_source {source!r}")
         rates = {lane_key(r.lane, r.service): r for r in contract.rates}
         inv = bundle.invoice
         out: list[RuleResult] = []
         for line in inv.lines:
-            rl = rates.get(lane_key(line.lane, line.service))
-            out.append(self._line(rule, inv, contract, line, rl, tol_pct))
+            if (inv.currency or "").strip().upper() != (contract.currency or "").strip().upper():
+                out.append(self._currency_mismatch(rule, inv, contract, line))
+            elif source == "effective":
+                eff = effective_rate(bundle, contract, line.lane, line.service, inv.invoice_date)
+                out.append(self._effective(rule, bundle, contract, line, eff, tol_pct))
+            else:
+                rl = rates.get(lane_key(line.lane, line.service))
+                out.append(self._line(rule, inv, contract, line, rl, tol_pct))
         return out
+
+    def _currency_mismatch(self, rule: Rule, inv: Invoice, contract: Contract,
+                           line: InvoiceLine) -> RuleResult:
+        return _result(
+            rule, "needs_review", line_id=line.line_id, expected=contract.currency, actual=inv.currency,
+            calculation=(f"invoice currency {inv.currency} != contract currency {contract.currency}; "
+                         f"rates not compared"),
+            evidence=[Evidence(doc_id=contract.doc_id, field="currency",
+                               text=f"contract currency {contract.currency}"),
+                      Evidence(doc_id=inv.doc_id, line_id=line.line_id, field="currency",
+                               text=f"invoice currency {inv.currency}, billed {money(line.rate):.2f}")],
+        )
+
+    def _effective(self, rule: Rule, bundle: CaseBundle, contract: Contract, line: InvoiceLine,
+                   eff: EffectiveRate, tol_pct: float) -> RuleResult:
+        inv = bundle.invoice
+        billed = money(line.rate)
+        line_ev = _line_ev(inv, line, f"{line.lane} {line.service} billed {billed:.2f} x {line.quantity:g}")
+        if eff.status == "not_found":
+            return _result(rule, "cannot_check", line_id=line.line_id, actual=billed,
+                           calculation=f"no contract or amendment rate for lane {line.lane} / {line.service}",
+                           evidence=[line_ev])
+        if eff.status == "base":
+            return _result(rule, "pass", line_id=line.line_id, expected=eff.rate, actual=billed,
+                           calculation="no applicable amendment; covered by R1", evidence=[line_ev])
+        if eff.status == "conflict":
+            rates = ", ".join(f"{r:.2f}" for r in eff.conflicting_rates)
+            amends = ", ".join(eff.conflicting_amendments)
+            day = eff.effective_date.isoformat() if eff.effective_date else "?"
+            return _result(
+                rule, "needs_review", line_id=line.line_id, expected=eff.conflicting_rates, actual=billed,
+                calculation=f"amendments {amends} all effective {day} set different rates ({rates})",
+                evidence=[*(Evidence(doc_id=a.doc_id, clause=f"{a.amendment_number} / {rl.clause}",
+                                     field="rate", text=f"amendment {a.amendment_number} effective {day}: "
+                                                        f"{rl.lane} {rl.service} rate {money(rl.rate):.2f}")
+                            for a in bundle.amendments
+                            if a.contract_number == contract.contract_number
+                            and a.effective_date == eff.effective_date
+                            for rl in a.rates
+                            if lane_key(rl.lane, rl.service) == lane_key(line.lane, line.service)),
+                          line_ev],
+            )
+        assert eff.rate is not None
+        agreed = eff.rate
+        ok = billed <= agreed * (1 + tol_pct / 100) + 1e-9
+        diff = round((billed - agreed) * line.quantity, 2)
+        pct = (billed - agreed) / agreed * 100 if agreed else 0.0
+        day = eff.effective_date.isoformat() if eff.effective_date else "?"
+        calc = (f"billed {billed:.2f} vs rate in force {agreed:.2f} (amendment {eff.amendment_number} "
+                f"effective {day}; {pct:+.2f}%, tolerance {tol_pct:g}%) "
+                f"x qty {line.quantity:g} = overcharge {diff:.2f}")
+        return _result(
+            rule, "pass" if ok else "fail", line_id=line.line_id,
+            expected=agreed, actual=billed, difference=diff, calculation=calc,
+            evidence=[Evidence(doc_id=eff.source_doc_id or "", clause=eff.clause, field="rate",
+                               text=f"{line.lane} {line.service} rate {agreed:.2f} from amendment "
+                                    f"{eff.amendment_number} effective {day}"),
+                      line_ev],
+        )
 
     def _line(self, rule: Rule, inv: Invoice, contract: Contract, line: InvoiceLine,
               rl: RateLine | None, tol_pct: float) -> RuleResult:
@@ -230,21 +307,78 @@ class MustExistTemplate(RuleTemplate):
 # --------------------------------------------------------------------------- cross_doc_match
 
 class CrossDocMatchTemplate(RuleTemplate):
-    """Invoice vendor must match contract vendor (normalised)."""
+    """An invoice field must match the contract.
+
+    params.field: "vendor" (default, normalised company name) or "currency" (case-insensitive).
+    params.on_fail: "fail" (default) or "needs_review" - the status used when they differ.
+    """
     name = "cross_doc_match"
     needs_contract = True
 
     def check(self, rule: Rule, bundle: CaseBundle, contract: Contract | None) -> list[RuleResult]:
         assert contract is not None
+        field = rule.params.get("field", "vendor")
+        on_fail = rule.params.get("on_fail", "fail")
+        if on_fail not in ("fail", "needs_review"):
+            raise ValueError(f"cross_doc_match: unknown on_fail {on_fail!r}")
         inv = bundle.invoice
-        a, b = company(inv.vendor), company(contract.vendor)
+        if field == "vendor":
+            raw_c, raw_i = contract.vendor, inv.vendor
+            a, b = company(raw_i), company(raw_c)
+        elif field == "currency":
+            raw_c, raw_i = contract.currency, inv.currency
+            a, b = (raw_i or "").strip().upper(), (raw_c or "").strip().upper()
+        else:
+            raise ValueError(f"cross_doc_match: unsupported field {field!r}")
         ok = a == b
         return [_result(
-            rule, "pass" if ok else "fail", expected=contract.vendor, actual=inv.vendor,
-            calculation=f"normalised '{a}' {'==' if ok else '!='} '{b}'",
-            evidence=[Evidence(doc_id=contract.doc_id, field="vendor", text=f"contract vendor {contract.vendor}"),
-                      Evidence(doc_id=inv.doc_id, field="vendor", text=f"invoice vendor {inv.vendor}")],
+            rule, "pass" if ok else on_fail, expected=raw_c, actual=raw_i,
+            calculation=f"{field}: normalised '{a}' {'==' if ok else '!='} '{b}'",
+            evidence=[Evidence(doc_id=contract.doc_id, field=field, text=f"contract {field} {raw_c}"),
+                      Evidence(doc_id=inv.doc_id, field=field, text=f"invoice {field} {raw_i}")],
         )]
+
+
+# --------------------------------------------------------------------------- data_quality
+
+class DataQualityTemplate(RuleTemplate):
+    """Invoice data must be usable: >=1 line, finite numbers, non-negative rates, unique line ids.
+
+    One needs_review result per problem, else a single pass. A negative QUANTITY with a positive
+    rate is a legitimate credit line and is not flagged.
+    """
+    name = "data_quality"
+
+    def check(self, rule: Rule, bundle: CaseBundle, contract: Contract | None) -> list[RuleResult]:
+        inv = bundle.invoice
+        problems: list[tuple[str | None, str, Evidence]] = []
+        if not inv.lines:
+            problems.append((None, "invoice has no lines",
+                             Evidence(doc_id=inv.doc_id, field="lines", text="0 invoice lines")))
+        seen: set[str] = set()
+        for line in inv.lines:
+            for fname in ("quantity", "rate", "amount"):
+                v = getattr(line, fname)
+                if not math.isfinite(v):
+                    problems.append((line.line_id, f"line {line.line_id}: {fname} is {v}",
+                                     Evidence(doc_id=inv.doc_id, line_id=line.line_id, field=fname,
+                                              text=f"{fname}={v}")))
+            if math.isfinite(line.rate) and line.rate < 0:
+                problems.append((line.line_id, f"line {line.line_id}: negative rate {line.rate:.2f}",
+                                 Evidence(doc_id=inv.doc_id, line_id=line.line_id, field="rate",
+                                          text=f"rate {line.rate:.2f}")))
+            if line.line_id in seen:
+                problems.append((line.line_id, f"duplicate line_id {line.line_id}",
+                                 Evidence(doc_id=inv.doc_id, line_id=line.line_id, field="line_id",
+                                          text=f"line_id {line.line_id} appears more than once")))
+            seen.add(line.line_id)
+        if not problems:
+            return [_result(rule, "pass", actual=len(inv.lines),
+                            calculation=f"{len(inv.lines)} line(s), finite non-negative rates, unique ids",
+                            evidence=[Evidence(doc_id=inv.doc_id, field="lines",
+                                               text=f"{len(inv.lines)} invoice lines")])]
+        return [_result(rule, "needs_review", line_id=lid, calculation=msg, evidence=[ev])
+                for lid, msg, ev in problems]
 
 
 # --------------------------------------------------------------------------- lookup (stub)
@@ -270,5 +404,6 @@ TEMPLATES: dict[str, RuleTemplate] = {
     t.name: t for t in (
         CompareTemplate(), ToleranceTemplate(), CalculationTemplate(), UniquenessTemplate(),
         DateWindowTemplate(), MustExistTemplate(), CrossDocMatchTemplate(), LookupTemplate(),
+        DataQualityTemplate(),
     )
 }

@@ -32,11 +32,37 @@ def company(name: str | None) -> str:
     return " ".join(words)
 
 
+# Lane separators: unicode arrows, ASCII arrows, hyphens/en/em dashes, slashes, " to ".
+_LANE_SEP = re.compile(r"\s+TO\s+|=>|->|[→⇒➔➜➡‐-―\-_/>]")
+# Equipment type aliases (after the size digits): 40HQ -> 40HC, 20DV/20DRY -> 20GP, bare 20 -> 20GP.
+_EQUIPMENT_ALIASES = {
+    "": "GP", "GP": "GP", "DV": "GP", "DC": "GP", "DRY": "GP", "STD": "GP", "DRYVAN": "GP",
+    "STANDARD": "GP", "HC": "HC", "HQ": "HC", "HIGHCUBE": "HC",
+}
+
+
+def _lane(lane: str) -> str:
+    text = _LANE_SEP.sub(" ", f" {(lane or '').upper()} ")
+    return re.sub(r"[\W_]+", "", text)  # keeps accented letters
+
+
+def _service(service: str) -> str:
+    # Drop quotes / feet marks / spaces, then the word FT/FEET/FOOT after the size.
+    s = re.sub(r"[^0-9A-Z]", "", (service or "").upper())
+    m = re.fullmatch(r"(\d{2})(?:FEET|FOOT|FT)?([A-Z]*)", s)
+    if not m:
+        return s
+    size, kind = m.groups()
+    return size + _EQUIPMENT_ALIASES.get(kind, kind)
+
+
 def lane_key(lane: str, service: str) -> str:
-    """Canonical lane+service key, e.g. ("Chennai - Rotterdam", "40 HC") -> "CHENNAIROTTERDAM|40HC"."""
-    def squash(s: str) -> str:
-        return re.sub(r"[\s\-‐-―_/>]+", "", (s or "").upper())
-    return f"{squash(lane)}|{squash(service)}"
+    """Canonical lane+service key, e.g. ("Chennai → Rotterdam", "40' HQ") -> "CHENNAIROTTERDAM|40HC".
+
+    Handles arrows, dashes, " to " between ports, case, spacing, feet marks and common
+    equipment aliases (HQ->HC, DV/DC/DRY/STD->GP, bare 20'/40' -> GP).
+    """
+    return f"{_lane(lane)}|{_service(service)}"
 
 
 def invoice_no(number: str | None) -> str:

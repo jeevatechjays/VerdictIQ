@@ -3,7 +3,10 @@
 SubAPI rules we follow (see DECISIONS.md):
 - Chat Completions only; no temperature/top_p/max_tokens/stop/seed or any other unknown field.
 - No native tool calling: we ask for a JSON object (response_format json_object) and validate it with Pydantic.
-- timeout=150, max_retries=0 in the SDK; we retry only HTTP 429, honouring Retry-After, at most 2 times.
+- timeout=VERDICTIQ_LLM_TIMEOUT_S (150), max_retries=0 in the SDK; we retry only HTTP 429, honouring
+  Retry-After, at most 2 times. Each retry is traced as an `error` event named `rate_limited`.
+- Per-run call budget (VERDICTIQ_MAX_LLM_CALLS, default 12): call `reset_budget()` at run start;
+  exceeding it raises LLMBudgetExceeded before any request is sent.
 """
 from __future__ import annotations
 
@@ -28,6 +31,10 @@ class LLMUnavailable(RuntimeError):
 
 class LLMError(RuntimeError):
     """The call failed or returned output we could not validate."""
+
+
+class LLMBudgetExceeded(LLMError):
+    """The per-run LLM call budget is used up; no request was sent."""
 
 
 def unreachable_message(base_url: str) -> str:
@@ -55,9 +62,28 @@ def extract_json(text: str) -> dict[str, Any]:
 
 class BaseLLM:
     name = "base"
+    is_mock = False
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.max_calls: int = settings.max_llm_calls
+        self.calls_made: int = 0
+        # Events raised inside _chat (e.g. 429 retries); complete_json flushes them to the tracer.
+        self._pending_events: list[dict[str, Any]] = []
+
+    def reset_budget(self) -> None:
+        """Start a new run: zero the per-run call counter."""
+        self.calls_made = 0
+
+    def _spend_call(self) -> None:
+        if self.calls_made >= self.max_calls:
+            raise LLMBudgetExceeded(f"LLM call budget exceeded ({self.max_calls} calls per run)")
+        self.calls_made += 1
+
+    def _flush_events(self, tracer: Tracer, node: str) -> None:
+        events, self._pending_events = self._pending_events, []
+        for ev in events:
+            tracer.emit(ev.pop("kind"), node, ev.pop("name"), **ev)
 
     def _chat(self, messages: list[dict[str, str]], *, model: str, json_mode: bool,
               context: dict[str, Any]) -> tuple[str, int, int]:
@@ -74,16 +100,25 @@ class BaseLLM:
         model = model or self.settings.model
         last_err = ""
         for attempt in (1, 2):
+            try:
+                self._spend_call()
+            except LLMBudgetExceeded as exc:
+                tracer.emit("error", node, "budget_exceeded", error=str(exc), purpose=purpose,
+                            calls_made=self.calls_made, max_calls=self.max_calls)
+                raise
             t0 = time.perf_counter()
             try:
                 text, tin, tout = self._chat(messages, model=model, json_mode=True, context=context or {})
             except LLMUnavailable:
+                self._flush_events(tracer, node)
                 tracer.emit("error", node, purpose, error="endpoint unreachable")
                 raise
             except LLMError as exc:
+                self._flush_events(tracer, node)
                 tracer.emit("llm_call", node, purpose, input=user, error=str(exc),
                             latency_ms=(time.perf_counter() - t0) * 1000, model=model, llm=self.name)
                 raise
+            self._flush_events(tracer, node)
             ms = (time.perf_counter() - t0) * 1000
             try:
                 parsed = schema.model_validate(extract_json(text))
@@ -118,20 +153,29 @@ class SubAPILLM(BaseLLM):
         for attempt in range(self.settings.max_429_retries + 1):
             try:
                 resp = self.client.chat.completions.create(**kwargs)
-                usage = resp.usage
-                text = resp.choices[0].message.content or ""
-                return text, (usage.prompt_tokens if usage else 0), (usage.completion_tokens if usage else 0)
+            # Order matters: APITimeoutError subclasses APIConnectionError.
+            except (openai.APITimeoutError, httpx.TimeoutException) as exc:
+                # The SDK may use its own httpx build, so match the cause by class name.
+                if "ConnectTimeout" in (type(exc).__name__, type(exc.__cause__).__name__):
+                    raise LLMUnavailable(unreachable_message(self.settings.base_url)) from None  # never connected
+                raise LLMError(f"timed out after {self.settings.timeout_s:.0f}s") from None
             except openai.RateLimitError as exc:
                 if attempt >= self.settings.max_429_retries:
-                    raise LLMError(f"rate limited (429) after {attempt} retries: {exc.message[:160]}") from None
-                time.sleep(_retry_after(exc.response, attempt))
+                    raise LLMError(f"rate limited (429) after {attempt} retries: {str(exc.message)[:160]}") from None
+                wait = _retry_after(exc.response, attempt)
+                self._pending_events.append({"kind": "error", "name": "rate_limited",
+                                             "error": f"HTTP 429, retry {attempt + 1} in {wait:.1f}s",
+                                             "retry_after": wait, "attempt": attempt + 1})
+                time.sleep(wait)
+                continue
             except (openai.APIConnectionError, httpx.ConnectError):
                 raise LLMUnavailable(unreachable_message(self.settings.base_url)) from None
-            except openai.APITimeoutError:
-                raise LLMError(f"timed out after {self.settings.timeout_s:.0f}s") from None
             except openai.APIStatusError as exc:
                 raise LLMError(f"HTTP {exc.status_code}: {str(exc.message)[:200]}") from None
-        raise LLMError("unreachable")  # pragma: no cover
+            except (openai.APIError, ValueError, TypeError) as exc:  # e.g. HTML body / undecodable JSON
+                raise LLMError(f"malformed reply from gateway: {type(exc).__name__}: {str(exc)[:160]}") from None
+            return _parse_completion(resp)
+        raise LLMError("rate limited (429): retries exhausted")  # pragma: no cover
 
     def ping(self) -> None:
         """Cheap reachability check (GET /health, no model call)."""
@@ -140,6 +184,27 @@ class SubAPILLM(BaseLLM):
             httpx.get(url, timeout=5, headers={"Authorization": f"Bearer {self.settings.api_key}"})
         except httpx.HTTPError:
             raise LLMUnavailable(unreachable_message(self.settings.base_url)) from None
+
+
+def _parse_completion(resp: Any) -> tuple[str, int, int]:
+    """Pull (text, tokens_in, tokens_out) out of a ChatCompletion, or raise LLMError if it is malformed."""
+    try:
+        choices = getattr(resp, "choices", None)
+        if not choices:
+            raise LLMError(f"malformed reply from gateway: no choices ({str(resp)[:120]!r})")
+        content = choices[0].message.content
+        if content is None:
+            raise LLMError("malformed reply from gateway: empty message content")
+        if not isinstance(content, str):
+            raise LLMError(f"malformed reply from gateway: content is {type(content).__name__}")
+        usage = getattr(resp, "usage", None)
+        tin = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+        tout = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+        return content, tin, tout
+    except LLMError:
+        raise
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise LLMError(f"malformed reply from gateway: {type(exc).__name__}: {str(exc)[:160]}") from None
 
 
 def _retry_after(response: httpx.Response | None, attempt: int) -> float:
@@ -180,6 +245,7 @@ def default_mock_policy(purpose: str, context: dict[str, Any]) -> dict[str, Any]
 
 class MockLLM(BaseLLM):
     name = "mock"
+    is_mock = True  # lets the graph label mock outputs "(mock)"
 
     def __init__(self, settings: Settings, policy: MockPolicy = default_mock_policy):
         super().__init__(settings)

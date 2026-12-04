@@ -72,7 +72,7 @@ def test_within_tolerance():
 
 def test_templates_registry():
     assert set(TEMPLATES) >= {"compare", "tolerance", "calculation", "uniqueness", "date_window",
-                              "must_exist", "cross_doc_match", "lookup"}
+                              "must_exist", "cross_doc_match", "lookup", "data_quality"}
     assert TEMPLATES["tolerance"].evaluate(rule("tolerance"), make_bundle(), make_contract()) == []
 
 
@@ -126,10 +126,11 @@ def test_compare_ignores_amendments():
     assert res.status == "fail"
 
 
-@pytest.mark.parametrize("template", ["compare", "date_window", "cross_doc_match"])
+@pytest.mark.parametrize("template", ["compare", "date_window", "cross_doc_match", "data_quality"])
 def test_cannot_check_without_contract(template):
     results = run(rule(template, tolerance_pct=1.0), make_bundle(), None)
-    assert len(results) == 1 and results[0].status == "cannot_check"
+    expected = "pass" if template == "data_quality" else "cannot_check"  # data_quality needs no contract
+    assert len(results) == 1 and results[0].status == expected
 
 
 # ---------------------------------------------------------------- calculation
@@ -210,3 +211,159 @@ def test_lookup():
     assert run(rule("lookup"), make_bundle(), None) == []
     assert run(rule("lookup", allowed=["Oceanic Freight Inc"]), make_bundle(), None)[0].status == "pass"
     assert run(rule("lookup", allowed=["Other"]), make_bundle(), None)[0].status == "fail"
+
+
+# ---------------------------------------------------------------- lane_key spellings
+
+def test_lane_key_spellings():
+    k = lane_key("Chennai - Rotterdam", "40HC")
+    assert lane_key("CHENNAI→ROTTERDAM", "40HC") == k
+    assert lane_key("chennai to rotterdam", "40HC") == k
+    assert lane_key("Chennai – Rotterdam", "40HC") == lane_key("Chennai — Rotterdam", "40HC") == k
+    assert lane_key("Chennai ⇒ Rotterdam", "40HC") == lane_key("Chennai ➔ Rotterdam", "40HC") == k
+    assert lane_key("Chennai -> Rotterdam", "40HC") == lane_key("  chennai=>rotterdam ", "40HC") == k
+    assert lane_key("Toronto - Toledo", "40HC") != lane_key("Ronto - Ledo", "40HC")
+
+
+@pytest.mark.parametrize("a,b", [
+    ("40' HC", "40HC"), ("40HQ", "40HC"), ("40' HQ", "40HC"), ("40'HC", "40HC"), ("40ft HC", "40HC"),
+    ("40’ hc", "40HC"), ("20' Dry", "20GP"), ("20DV", "20GP"), ("20DC", "20GP"), ("20 STD", "20GP"),
+    ("20'", "20GP"), ("20FT", "20GP"), ("40'", "40GP"), ("40 GP", "40GP"),
+])
+def test_lane_key_equipment_aliases(a, b):
+    assert lane_key("X", a) == lane_key("X", b)
+
+
+def test_lane_key_distinguishes_equipment():
+    assert lane_key("X", "40HC") != lane_key("X", "40GP")
+    assert lane_key("X", "20GP") != lane_key("X", "40GP")
+
+
+# ---------------------------------------------------------------- compare rate_source=effective (R8)
+
+def _amend(rate: float, number: str = "A1", day: date = date(2026, 3, 1), doc_id: str | None = None):
+    from verdictiq.models import Amendment
+    return Amendment(doc_id=doc_id or number, contract_number="CN-100", amendment_number=number,
+                     effective_date=day,
+                     rates=[RateLine(line_id="RL1", lane="CHENNAI-ROTTERDAM", service="40HC", rate=rate,
+                                     clause="Schedule A, clause 3.1")])
+
+
+R8 = dict(rate_source="effective", tolerance_pct=1.0)
+
+
+def test_r8_catches_lowered_rate_billed_at_old_rate():
+    b = make_bundle([make_line(rate=2000.0, qty=2)])
+    b.amendments = [_amend(1810.0)]
+    [res] = run(rule("compare", rid="R8", **R8), b, make_contract())
+    assert res.status == "fail" and res.investigable
+    assert res.expected == 1810.0 and res.actual == 2000.0 and res.difference == 380.0
+    assert any(e.doc_id == "A1" and e.clause == "A1 / Schedule A, clause 3.1" for e in res.evidence)
+    # R1 (base) does not see it
+    [r1] = run(rule("compare", tolerance_pct=1.0), b, make_contract())
+    assert r1.status == "pass"
+
+
+def test_r8_pass_when_billed_amended_rate():
+    b = make_bundle([make_line(rate=1810.0)])
+    b.amendments = [_amend(1810.0)]
+    [res] = run(rule("compare", **R8), b, make_contract())
+    assert res.status == "pass" and res.difference == 0.0
+
+
+def test_r8_no_amendment_defers_to_r1():
+    b = make_bundle([make_line(rate=2500.0)])
+    [res] = run(rule("compare", **R8), b, make_contract())
+    assert res.status == "pass" and res.calculation == "no applicable amendment; covered by R1"
+
+
+def test_r8_conflict_needs_review():
+    b = make_bundle([make_line(rate=2000.0)])
+    b.amendments = [_amend(1810.0, "A1"), _amend(1900.0, "A2")]
+    [res] = run(rule("compare", **R8), b, make_contract())
+    assert res.status == "needs_review"
+    assert res.expected == [1810.0, 1900.0]
+    assert {e.doc_id for e in res.evidence} >= {"A1", "A2"}
+
+
+def test_r8_unknown_lane_cannot_check():
+    b = make_bundle([make_line(lane="MUMBAI-HAMBURG")])
+    [res] = run(rule("compare", **R8), b, make_contract())
+    assert res.status == "cannot_check"
+
+
+def test_compare_bad_rate_source():
+    with pytest.raises(ValueError):
+        run(rule("compare", rate_source="nope"), make_bundle(), make_contract())
+
+
+def test_compare_currency_mismatch_needs_review():
+    b = make_bundle(currency="eur")
+    for params in ({"tolerance_pct": 1.0}, R8):
+        [res] = run(rule("compare", **params), b, make_contract())
+        assert res.status == "needs_review" and res.difference is None
+    [ok] = run(rule("compare", tolerance_pct=1.0), make_bundle(currency="usd"), make_contract())
+    assert ok.status == "pass"
+
+
+# ---------------------------------------------------------------- cross_doc_match currency (R9)
+
+def test_cross_doc_match_currency():
+    r = rule("cross_doc_match", rid="R9", field="currency", on_fail="needs_review")
+    assert run(r, make_bundle(currency="usd"), make_contract())[0].status == "pass"
+    [res] = run(r, make_bundle(currency="EUR"), make_contract())
+    assert res.status == "needs_review" and res.expected == "USD" and res.actual == "EUR"
+    assert run(rule("cross_doc_match", field="currency"), make_bundle(currency="EUR"),
+               make_contract())[0].status == "fail"
+
+
+def test_cross_doc_match_bad_params():
+    with pytest.raises(ValueError):
+        run(rule("cross_doc_match", field="buyer_tax_id"), make_bundle(), make_contract())
+    with pytest.raises(ValueError):
+        run(rule("cross_doc_match", on_fail="ignore"), make_bundle(), make_contract())
+
+
+# ---------------------------------------------------------------- data_quality (R10)
+
+def _dq(bundle):
+    return run(rule("data_quality", rid="R10"), bundle, None)
+
+
+def test_data_quality_clean_passes():
+    [res] = _dq(make_bundle())
+    assert res.status == "pass" and not res.investigable
+
+
+def test_data_quality_credit_line_passes():
+    credit = make_line(line_id="L2", qty=-1, rate=2490.0, amount=-2490.0)
+    [res] = _dq(make_bundle([make_line(), credit]))
+    assert res.status == "pass"
+
+
+def test_data_quality_no_lines():
+    [res] = _dq(make_bundle([], total=0.0))
+    assert res.status == "needs_review" and "no lines" in res.calculation
+
+
+@pytest.mark.parametrize("field", ["rate", "quantity", "amount"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_data_quality_non_finite(field, bad):
+    kw = {"rate": 100.0, "qty": 1, "amount": 100.0}
+    kw[{"quantity": "qty"}.get(field, field)] = bad
+    b = make_bundle([make_line(**kw)], total=0.0)
+    res = _dq(b)
+    assert [r.status for r in res] == ["needs_review"] and res[0].line_id == "L1"
+    assert field in res[0].calculation
+
+
+def test_data_quality_negative_rate():
+    [res] = _dq(make_bundle([make_line(rate=-100.0, qty=1)]))
+    assert res.status == "needs_review" and "negative rate" in res.calculation
+
+
+def test_data_quality_duplicate_line_ids_and_multiple_problems():
+    res = _dq(make_bundle([make_line(), make_line(rate=-5.0, qty=1)]))
+    assert [r.status for r in res] == ["needs_review", "needs_review"]
+    assert any("duplicate line_id L1" in r.calculation for r in res)
+    assert any("negative rate" in r.calculation for r in res)

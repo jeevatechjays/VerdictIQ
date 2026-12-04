@@ -221,7 +221,7 @@ def _build_case(case_no: int, contract: Contract, seed: int, fake: Faker) -> dic
                 rates=[RateLine(line_id=f"{no}-1", lane=ln.lane, service=ln.service, rate=rate,
                                 clause=f"Amendment {no}, clause 2.1")]))
         _set_rate(ln, xa)
-        verdict, failed = Verdict.NEEDS_REVIEW, ["R1"]
+        verdict, failed = Verdict.NEEDS_REVIEW, ["R1", "R8"]
         cause = (f"Amendments A1 ({xa:.2f}) and A2 ({xb:.2f}) are both effective 2026-04-01 for {ln.lane} "
                  f"{ln.service}; conflicting rates, invoice billed {xa:.2f} vs base {base:.2f}.")
 
