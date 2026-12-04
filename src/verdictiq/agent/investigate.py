@@ -19,6 +19,7 @@ from ..trace import Tracer
 
 MAX_STEPS = 4
 ACTIONS = ("find_amendment", "find_credit_note", "apply_tolerance", "conclude")
+FALLBACK_ORDER = ("find_amendment", "find_credit_note", "apply_tolerance")
 
 Resolution = Literal["explained", "conflict", "unexplained", "error"]
 
@@ -149,9 +150,10 @@ class Investigator:
                     system=SYSTEM_PROMPT, user=self._prompt(result, steps), schema=InvestigateDecision,
                     purpose="investigate", node="investigate", tracer=self.tracer, context=context)
             except LLMError as exc:
-                steps.append(InvestigationStep(step=n, rule_id=result.rule_id, line_id=result.line_id,
-                                               action="conclude", outcome="error", observation=f"LLM failed: {exc}"))
-                resolution = "error"
+                # The model is unavailable (timeout, bad JSON, budget). The actions are deterministic, so run the
+                # remaining ones in a fixed order instead of leaving this line unchecked.
+                self.tracer.emit("decision", "investigate", "fallback_fixed_order", output=f"LLM failed: {exc}")
+                resolution = self._fallback(result, state, steps, seen, n, str(exc))
                 break
             sig = decision.action  # actions take no meaningful args: repeating one is a loop
             if decision.action == "conclude":
@@ -182,6 +184,23 @@ class Investigator:
         summary = "; ".join(s.observation for s in steps if s.action != "conclude") or "No investigation steps."
         return Investigation(rule_id=result.rule_id, line_id=result.line_id, resolution=resolution,
                              remaining_overcharge=round(remaining, 2), steps=steps, summary=summary)
+
+    def _fallback(self, result: RuleResult, state: dict[str, Any], steps: list[InvestigationStep], seen: set[str],
+                  n: int, why: str) -> Resolution:
+        """Run every remaining deterministic action without the LLM. Code decides the outcome as usual."""
+        for action in FALLBACK_ORDER:
+            if action in seen:
+                continue
+            seen.add(action)
+            step = getattr(self, action)(result, state)
+            step.step, step.reason = n, f"fixed-order fallback (LLM unavailable: {why[:80]})"
+            n += 1
+            steps.append(step)
+            self.tracer.emit("tool_call", "investigate", action, input={"rule": result.rule_id, "line": result.line_id,
+                             "reason": "fallback"}, output=f"[{step.outcome}] {step.observation}")
+            if step.outcome in ("explained", "conflict"):
+                return step.outcome  # type: ignore[return-value]
+        return "unexplained"
 
     def _prompt(self, result: RuleResult, steps: list[InvestigationStep]) -> str:
         inv = self.bundle.invoice

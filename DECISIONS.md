@@ -179,3 +179,28 @@ Observations from the real traces:
 Caveat: 15 synthetic cases written by the same team that wrote the rules. 100% here shows the pipeline is correct end to end, not that it generalises. Week 3 adds 50+ cases, a held-out split and a weakened-agent check.
 
 Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock_2026-12-04.md`. Sample trace: `runs/sample/case_04_subapi.jsonl`.
+
+---
+
+## 2026-12-04 — Independent QA round and fixes
+
+**Context.** 15/15 on our own generated cases proved the pipeline runs, not that verdicts are right. Four independent QA passes (fresh-user install, 25 hand-written customer cases with expectations fixed before running, raw extractor integration, robustness/safety with a fake LLM server) tested the build without seeing our reasoning.
+
+**What they found (before fixes).** 20/25 on hand-written cases. Two silent wrong PASSes: an amendment that *lowers* the rate while the vendor bills the old rate (our "R1 checks the base rate" call missed it), and EUR invoice vs USD contract. Also: lane spellings (`→`, `40' HC`) gave CANNOT_CHECK, an explained line could hide an unchecked line, Windows Git Bash crashed on Unicode output, no LLM-call cap per invoice, timeouts reported as "endpoint down", empty/negative invoices passed, an explanation could contradict the verdict. The LLM never caused a wrong verdict.
+
+**Decision.**
+- R8: billed rate <= rate *in force* (shared precedence helper, also used by the investigation). R1 stays on the base rate so raises still show as PASS_EXPLAINED with evidence.
+- R9 currency must match (needs review), R10 data quality (empty, NaN, negative rate, duplicate line ids).
+- Verdict policy: unexplained fail -> MISMATCH; else any needs-review/conflict/LLM error -> NEEDS_REVIEW (with potential overcharge); else any unchecked line -> CANNOT_CHECK; else explained -> PASS_EXPLAINED; else PASS.
+- Investigation stops in code once a failure is explained or a conflict is found (the real model wasted 2 calls on case_15 before). One investigation per invoice line. Per-invoice LLM budget (`VERDICTIQ_MAX_LLM_CALLS`, default 12); exceeding it -> NEEDS_REVIEW, never a guess.
+- The explanation is rejected if it contradicts the verdict; vendor free text is no longer sent to the model.
+- UTF-8 console on Windows, friendly CLI errors, timeout != unreachable.
+- The 25 QA cases are now a second eval suite (`data/cases/freight_qa`, `eval --suite qa`).
+
+**Not fixed (Week 2).** Extractor integration: today a customer writes a mapper to our JSON (example in `examples/extractors/`). An OCR misread still becomes a confident MISMATCH because extractor confidence cannot reach the engine. Planned: a per-field contract (value/raw/confidence/page/bbox) and "low-confidence failing field -> NEEDS_REVIEW (possible extraction error)".
+
+**Consequences.** The headline number is now "40 cases, 25 of them written independently", which is a much more honest claim than 15/15 on our own data.
+
+**Re-verification (same day).** A second independent QA pass on a fresh clone confirmed all 10 fixes and found two new issues, both fixed:
+- When the LLM budget ran out, the reported overcharge silently left out the lines that were never investigated. Now, if the model fails for any reason (timeout, bad JSON, budget), the remaining deterministic actions run in a fixed order (amendment, credit note, tolerance), so every line is still checked and counted. Code still decides.
+- The contradiction check was a keyword list, so "Everything checks out" slipped through. It is now structural: a MISMATCH explanation must use mismatch vocabulary and state the exact overcharge, and must not use approval phrases (negated phrases such as "should not be approved" are allowed). If any of this fails, the template explanation is used.

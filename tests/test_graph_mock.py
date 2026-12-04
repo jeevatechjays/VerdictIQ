@@ -85,11 +85,48 @@ def test_report_falls_back_when_numbers_invented():
     assert "99999.99" not in state["explanation"]
 
 
-def test_invalid_llm_json_degrades_gracefully():
+def test_invalid_llm_json_falls_back_to_fixed_order():
+    """Broken model output: the deterministic actions still run, so the credit note is still found."""
     llm = MockLLM(get_settings("mock"), policy=lambda p, c: {"wrong": "shape"})
-    state, _ = _run(next(c for c in CASES if c.name == "case_14"), llm=llm)
-    assert state["verdict"] == Verdict.NEEDS_REVIEW       # investigation failed -> never guess
+    state, tracer = _run(next(c for c in CASES if c.name == "case_14"), llm=llm)
+    assert state["verdict"] == Verdict.PASS_EXPLAINED
+    assert any(e.name == "fallback_fixed_order" for e in tracer.events)
     assert state["explanation_source"] == "template"
+
+
+def test_budget_exhaustion_still_counts_every_line(tmp_path):
+    """N1: with a tiny LLM budget every overcharged line is still investigated and counted."""
+    import dataclasses, json, shutil
+    src = next(c for c in CASES if c.name == "case_04")
+    case = tmp_path / "many_over"
+    shutil.copytree(src, case)
+    inv = json.loads((case / "invoice.json").read_text(encoding="utf-8"))
+    line = next(ln for ln in inv["lines"] if ln["line_id"] == "L2")
+    inv["lines"] = [{**line, "line_id": f"L{i}"} for i in range(1, 11)]
+    inv["total"] = round(sum(ln["amount"] for ln in inv["lines"]) + inv["tax"], 2)
+    (case / "invoice.json").write_text(json.dumps(inv), encoding="utf-8")
+    llm = MockLLM(dataclasses.replace(get_settings("mock"), max_llm_calls=3))
+    state, _ = _run(case, llm=llm)
+    single, _ = _run(src)
+    assert state["verdict"] == Verdict.MISMATCH
+    assert state["overcharge"] == pytest.approx(10 * single["overcharge"], abs=0.05)
+
+
+@pytest.mark.parametrize("text", [
+    "No overcharge was found; the billed rates match the contract.",
+    "Everything checks out and the invoice can be paid.",
+    "The invoice is fully compliant.",
+    "Line L2 was reviewed.",  # says nothing about the problem
+])
+def test_explanation_contradicting_mismatch_is_rejected(text):
+    from verdictiq.graph import consistent_with_verdict
+    assert not consistent_with_verdict(text, Verdict.MISMATCH, 623.04)
+
+
+def test_honest_mismatch_explanation_is_accepted():
+    from verdictiq.graph import consistent_with_verdict
+    assert consistent_with_verdict("Line L2 is overcharged: billed 2325.76 vs 2170.00, overcharge 623.04. "
+                                   "It is not compliant with the contract.", Verdict.MISMATCH, 623.04)
 
 
 def test_numbers_grounded_and_extract_json():
