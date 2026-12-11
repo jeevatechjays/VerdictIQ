@@ -57,7 +57,7 @@ Why:
 **Decision.**
 - Use `response_format: json_object` and validate every reply with Pydantic. Code controls the flow; the LLM only fills JSON.
 - Send no sampling parameters.
-- Client `timeout=150`, `max_retries=0`. Our own retry on 429, honouring `Retry-After`, max 2 retries. Fail gracefully with a clear message if the endpoint is down.
+- Client `timeout=150`, `max_retries=0`. Our own retry on 429, honouring `Retry-After`, max 2 retries. Fail gracefully with a clear message if the endpoint is down. *(Retry part superseded by "LLM retry and timeout policy (Week 2)", 2026-12-11.)*
 - Record `usage` on every call. Report an API-equivalent cost estimate ($3 / $15 per million input / output tokens). Marginal cost is $0.
 - Model `claude` (Sonnet, low effort) by default; `claude/haiku` for cheap calls.
 - Add a deterministic mock LLM (`--llm mock`) so tests and smoke runs need no SubAPI.
@@ -379,6 +379,41 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 **Decision.** Accept the trade-off. The extra cost buys 0% missed mismatches.
 
 **Consequences.** Next step: trim the tool-menu prompt.
+
+---
+
+## 2026-12-11 — LLM retry and timeout policy (Week 2)
+
+**Context.** Week 1 retried only on 429, at most 2 retries ("LLM via SubAPI", 2026-12-04). A slow or flaky gateway (timeout, 5xx, dropped connection) failed the call at once.
+
+**Decision.** `_chat_with_retry` in `llm.py` wraps every LLM call.
+- Per-call timeout `VERDICTIQ_LLM_TIMEOUT_S` (150 s). The SDK's own retries stay off (`max_retries=0`).
+- Up to 3 attempts in total (`VERDICTIQ_LLM_MAX_RETRIES`) on a read timeout, HTTP 5xx, a connection dropped mid-request and 429.
+- Backoff 1 / 2 / 4 s, capped at 8 s, with ±20% jitter. On 429, `Retry-After` is used instead, clamped to 0..60 s.
+- No retry on other 4xx or on a refused connection (connect error or connect timeout). A refused connection means SubAPI is not running: fail fast with a clear message.
+- Retries respect the run's wall-time cap: the wait is checked against the RunBudget before sleeping and again after. A retry that would pass the cap is not made, and `budget_stop` is traced.
+- Each retry is traced as a `retry` event with the reason, attempt and backoff.
+
+**Alternatives.** The SDK's built-in retries (no trace events, no budget check). Retrying 4xx (a bad request stays bad).
+
+**Consequences.** Injected `llm=timeout` and `llm=http500` faults are retried and give the same verdict. Supersedes the retry part of "LLM via SubAPI" (2026-12-04).
+
+---
+
+## 2026-12-11 — Context policy for the investigate prompt
+
+**Context.** Each investigate step sends the whole state to the model. Without a policy, the prompt grows with every step, and document text (amendment notes, credit-note reasons) could reach the model as instructions.
+
+**Decision.** `agent/prompt.py` builds the prompt by code.
+- The last 3 steps are kept in full. Older steps become one-line summaries (`tool → outcome`).
+- Each observation and the echoed args are capped at 300 chars.
+- Document text is fenced as `{"untrusted_text": ...}`. The invoice part carries no free text.
+- The prompt is capped at 6000 chars. If it is too long, the oldest full steps are summarised first; only then is it truncated.
+- Every `llm_call` event traces `prompt_chars`.
+
+**Alternatives.** Send the full history (grows without limit). Ask the LLM to summarise (costs a call, and the summary is not trusted).
+
+**Consequences.** Prompt size is bounded and visible in the trace. Older steps lose detail, so the model sees only their outcome.
 
 ---
 

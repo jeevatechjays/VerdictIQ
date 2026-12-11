@@ -1,10 +1,10 @@
 # Evals
 
-Status: Week 1 placeholder. The full eval plan is Week 3.
+Status as of 2026-12-11: Week 2 (harness). 51 synthetic cases in 3 suites: `freight` 15 (golden, seeded), `freight_qa` 25 (independent QA) and `freight_harness` 11 (h01–h11). Vendors are fictional. The Week 2 sections below cover the qa and harness suites and the results.
 
-## Current golden set
+## Golden suite (`freight`)
 
-15 synthetic, seeded cases in `data/cases/freight/case_01` .. `case_15`. Vendors are fictional.
+15 seeded cases in `data/cases/freight/case_01` .. `case_15`.
 
 | Cases | Scenario | Expected verdict |
 |---|---|---|
@@ -42,11 +42,13 @@ Reports are written to `evals/reports/`.
 
 ## Week 3 plan
 
-- Grow to 50+ cases, with a dev / held-out split.
+Done in Week 2: 51 cases (was 15), and prompt-injection cases (h01–h03, injected through tool results). Still open:
+
+- A dev / held-out split.
 - LLM-as-judge for explanation quality, checked for agreement with hand labels.
 - Trajectory checks: did the agent take sensible actions in a sensible order, within the step cap.
 - Weakened-agent check: disable `investigate`. False alarms must rise. If they do not, the set does not test the agent.
-- Prompt-injection cases (instructions hidden in invoice notes).
+- Re-run the real model to confirm the narrowed explanation guard (see "Golden cases from real-model failures").
 
 ---
 
@@ -103,6 +105,21 @@ Real model, 51 cases, 2026-12-11.
 Also: 137 LLM calls in total, about 6.1k tokens per invoice on average, and a total cost of about $1.13.
 
 Gate: 100% verdict accuracy and 0% false alarms on all 51 cases.
+
+The real run used `eval` without `--with-actions`, so it measured verdicts and recommendations, not hold proposals.
+
+### Mock run with actions
+
+`verdictiq eval --llm mock --with-actions`, 51 cases, 2026-12-11. This is mock (code-path) evidence, not a measure of the model.
+
+| Metric | Value |
+|---|---|
+| Verdict accuracy | 51/51 (100%) |
+| Recommendation accuracy | 100% |
+| Action accuracy | 11/11 (100%); only the harness cases state `expected_action` |
+| False alarms / missed mismatches | 0% / 0% |
+
+Report: `evals/reports/sample_mock_with_actions_2026-12-11.md`.
 
 ### Failure categories in the real run
 
