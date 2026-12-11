@@ -49,9 +49,10 @@ PACK_SUITES: dict[str, dict[str, Path]] = {
     "freight_ratecard": {
         "golden": REPO_ROOT / "data" / "cases" / "freight",
         "qa": REPO_ROOT / "data" / "cases" / "freight_qa",
+        "harness": REPO_ROOT / "data" / "cases" / "freight_harness",
     },
 }
-SUITES = ("golden", "qa", "all")
+SUITES = ("golden", "qa", "harness", "all")
 
 M = TypeVar("M", bound=BaseModel)
 

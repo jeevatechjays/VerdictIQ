@@ -184,11 +184,11 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
 @app.command("eval")
 def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Optional[str] = LLM_OPT,
              case: Optional[list[str]] = typer.Option(None, "--case", help="limit to these case ids"),
-             suite: str = typer.Option("all", "--suite", help="golden, qa or all")) -> None:
+             suite: str = typer.Option("all", "--suite", help="golden, qa, harness or all")) -> None:
     """Run all cases, compare with expected.json, print metrics and write evals/reports/."""
     from evals.run_evals import run_evals
     if suite not in SUITES:
-        _die(f"Unknown --suite '{suite}' (use golden, qa or all)")
+        _die(f"Unknown --suite '{suite}' (use golden, qa, harness or all)")
     _check_pack(pack)
     _check_llm_mode(llm)
     try:
