@@ -131,7 +131,7 @@ These are the five cases most likely to bite a user that no task tests by defaul
 - Produces: `_metrics` adds `avg_cost_usd`, `p95_cost_usd` (same p95 index rule as latency) and `failure_categories: dict[str, int]`.
 
 - [ ] **Step 1:** `git checkout -b week-2`, then run `pytest -q`. Expected: `223 passed`.
-- [ ] **Step 2:** Start SubAPI (`cd C:\Users\jeeva\subAPI; npm start`, in its own window), then run `verdictiq eval`.
+- [ ] **Step 2:** Start SubAPI (`cd <path-to-subAPI>; npm start`, in its own window), then run `verdictiq eval`.
   - Expected: 40/40.
   - Save the report path and note every failure or degraded run for Task 11. If there are none, write "none" in `DECISIONS.md` at Task 12.
 - [ ] **Step 3: Write failing tests** in `tests/test_categorize.py`. Build `TraceEvent`s by hand with a `Tracer(write=False)` and `.emit(...)`.
