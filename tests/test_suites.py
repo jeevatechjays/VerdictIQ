@@ -12,11 +12,12 @@ PACK = "freight_ratecard"
 
 
 def test_suite_counts():
-    golden, qa, all_ = (list_cases(PACK, s) for s in ("golden", "qa", "all"))
+    golden, qa, harness, all_ = (list_cases(PACK, s) for s in ("golden", "qa", "harness", "all"))
     assert len(golden) == 15
     assert len(qa) == 25
-    assert len(all_) == 40
-    assert all_ == golden + qa  # golden first
+    assert len(harness) == 11
+    assert len(all_) == 51
+    assert all_ == golden + qa + harness  # golden first
     assert list_cases(PACK) == all_  # default suite is "all"
     assert {p.parent.name for p in golden} == {"freight"}
     assert {p.parent.name for p in qa} == {"freight_qa"}

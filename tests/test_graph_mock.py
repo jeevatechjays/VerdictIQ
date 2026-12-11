@@ -26,7 +26,7 @@ def _run(case_dir: Path, llm=None, tmp_path: Path | None = None):
 
 
 def test_fifteen_cases_exist():
-    assert len(GOLDEN) == 15 and len(CASES) == 40
+    assert len(GOLDEN) == 15 and len(CASES) == 51
 
 
 @pytest.mark.parametrize("case_dir", CASES, ids=[c.name for c in CASES])
