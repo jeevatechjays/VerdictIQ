@@ -100,14 +100,16 @@ def test_approve_in_new_session_writes_held(env, caplog):
     events = load_trace(tracer2.path)
     kinds = [e.kind for e in events]
     assert kinds.count("run_end") == 1 and kinds[-1] == "run_end"
-    assert kinds.index("run_paused") < kinds.index("run_resumed") < kinds.index("approval") < kinds.index("action")
+    pairs = [(e.kind, e.name) for e in events]
+    assert (pairs.index(("approval", "requested")) < kinds.index("run_paused") < kinds.index("run_resumed")
+            < pairs.index(("approval", "granted")) < pairs.index(("action", "written")))
     assert [e.seq for e in events] == list(range(1, len(events) + 1))
     end = events[-1]
     assert end.meta["approval_wait_s"] >= 0
     assert end.meta["action_status"] == "held" and end.meta["recommendation"] == "hold_payment"
     for key in ("tool_steps", "tool_errors", "retries"):
         assert key in end.meta
-    approval = next(e for e in events if e.kind == "approval")
+    approval = next(e for e in events if e.kind == "approval" and e.name != "requested")
     assert approval.name == "granted" and approval.meta["by"] == "alice"
     action = next(e for e in events if e.kind == "action")
     assert action.name == "written" and action.meta["decision"] == "held"
@@ -181,3 +183,38 @@ def test_budget_stop_still_proposes_hold(env):
     assert state["verdict"] == Verdict.MISMATCH
     assert state["action_status"] == "awaiting_approval"
     assert state["hold_proposal"].disputed_amount == pytest.approx(623.04, abs=0.01)
+
+
+def test_approval_requested_event_before_pause(env):
+    state, tracer = _pause(env)
+    events = load_trace(tracer.path)
+    req = [e for e in events if e.kind == "approval" and e.name == "requested"]
+    assert len(req) == 1
+    assert req[0].meta["disputed_amount"] == pytest.approx(state["hold_proposal"].disputed_amount)
+    assert events.index(req[0]) < next(i for i, e in enumerate(events) if e.kind == "run_paused")
+
+
+def _skipped(tracer):
+    return [e for e in tracer.events if e.kind == "action" and e.name == "skipped"]
+
+
+def test_action_skipped_not_overcharge(env):
+    state, tracer = _pause(env, H04)
+    assert state["verdict"] == Verdict.MISMATCH
+    sk = _skipped(tracer)
+    assert len(sk) == 1 and sk[0].meta["reason"] == "not_overcharge"
+
+
+def test_action_skipped_no_action(env):
+    tracer = Tracer(runs_dir=env["runs"])
+    state = run_case(CASE_04, PACK, _llm(), tracer, actions=False)
+    assert state["verdict"] == Verdict.MISMATCH and state["overcharge"] > 0
+    sk = _skipped(tracer)
+    assert len(sk) == 1 and sk[0].meta["reason"] == "no_action"
+
+
+def test_no_action_skipped_event_on_pass_or_proposal(env):
+    _, tracer = _pause(env, CASE_01)
+    assert _skipped(tracer) == []
+    _, tracer = _pause(env)
+    assert _skipped(tracer) == []

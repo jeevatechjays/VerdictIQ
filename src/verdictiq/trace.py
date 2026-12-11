@@ -139,6 +139,10 @@ def _detail(e: TraceEvent) -> str:
         return f"{e.name} attempt {m.get('attempt', '?')} backoff {float(m.get('backoff_ms', 0) or 0):.0f} ms"
     if e.kind == "budget_stop":
         return f"cap {m.get('cap', e.name)} value {m.get('value', '?')} limit {m.get('limit', '?')}"
+    if e.kind == "approval" and e.name == "requested":
+        return f"hold proposed: {m.get('disputed_amount', '?')} {m.get('currency', '')}".rstrip()
+    if e.kind == "action" and e.name == "skipped":
+        return f"no hold: {m.get('reason', '?')}"
     if e.kind == "approval":
         return f"{e.name} by {m.get('by', '?')}" + (f": {m['reason']}" if m.get("reason") else "")
     if e.kind == "action":

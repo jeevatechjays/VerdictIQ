@@ -334,7 +334,10 @@ def needs_hold(state: GraphState) -> bool:
 
 def make_propose_hold(tracer: Tracer) -> Callable[[GraphState], dict]:
     def propose_hold(state: GraphState) -> dict:
-        return {"hold_proposal": build_proposal(state, tracer.run_id), "action_status": "awaiting_approval"}
+        proposal = build_proposal(state, tracer.run_id)
+        tracer.emit("approval", "propose_hold", "requested", invoice_number=proposal.invoice_number,
+                    disputed_amount=proposal.disputed_amount, currency=proposal.currency)
+        return {"hold_proposal": proposal, "action_status": "awaiting_approval"}
     return propose_hold
 
 
@@ -414,6 +417,8 @@ def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: F
                     active_ms=tracer.elapsed_ms, **_end_meta(tracer, final, budget))
         return final
     final.setdefault("action_status", "none")
+    if final.get("verdict") == Verdict.MISMATCH and final.get("hold_proposal") is None:
+        tracer.emit("action", "graph", "skipped", reason="no_action" if needs_hold(final) else "not_overcharge")
     _emit_run_end(tracer, final, budget)
     return final
 
