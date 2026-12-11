@@ -338,3 +338,26 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 **Decision.** Do not change the guard this week. It fails safe: the output is the template anyway.
 
 **Consequences.** Known Week 3 fix: stop the guard rejecting the code's own template, or fix the NEEDS_REVIEW wording. Until then, one mock `hallucinated` count on q11 is expected.
+
+---
+
+## 2026-12-11 — Trace event names: spec names map to kind/name pairs
+
+**Context.** Spec §6.7 names the harness events (`approval_requested`, `action_written`, ...). The trace schema already has a `kind` field plus a `name` field, and the code emits the events as kind/name pairs.
+
+**Decision.** Keep the kind/name pairs. The mapping is:
+
+| Spec event | kind / name |
+|---|---|
+| `injection_suspected` | `guard` / `injection_suspected` |
+| `approval_requested` | `approval` / `requested` |
+| `approval_granted` | `approval` / `granted` |
+| `approval_rejected` | `approval` / `rejected` |
+| `action_written` | `action` / `written` |
+| `action_skipped` | `action` / `skipped` (meta `reason`: `no_action` or `not_overcharge`) |
+
+`approval`/`requested` is emitted when the hold is proposed, before the pause. `action`/`skipped` is emitted when a MISMATCH run ends without a proposal.
+
+**Alternatives.** Rename the events to the spec's flat names. Rejected: it would add new `kind` values for one event each.
+
+**Consequences.** To find a spec event in a trace, filter on kind and name. The q11 template-guard item from "Monday's findings" is now fixed (the NEEDS_REVIEW guard accepts "NEEDS_REVIEW"), so the mock eval no longer counts a `hallucinated` on q11.

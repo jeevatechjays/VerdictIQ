@@ -14,3 +14,4 @@ If the two disagree, fix the YAML and confirm it again.
 - The amended rate applies in both directions: if an amendment lowers the rate, billing the old (higher) rate is an overcharge.
 - Invoice currency must match the contract currency.
 - Invoice must have at least one valid line with non-negative finite rates and unique line ids (a negative quantity on a credit line is fine).
+- A credit note reduces an overcharge: credit notes from the same vendor for this invoice number, with no line id or with this line's id, are added up and subtracted from the line's overcharge. If they cover it (to within 1.00), the line is explained; otherwise the rest remains an overcharge.

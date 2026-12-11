@@ -235,7 +235,7 @@ _NEGATIVE = re.compile(r"\b(overcharg\w*|overbill\w*|mismatch\w*|discrepanc\w*|e
 _REQUIRED = {
     Verdict.MISMATCH: re.compile(r"\b(overcharg\w*|overbill\w*|mismatch\w*|exceed\w*|fail\w*|discrepanc\w*|"
                                  r"does not match|incorrect|wrong|duplicate|outside)\b", re.I),
-    Verdict.NEEDS_REVIEW: re.compile(r"\b(review|conflict\w*|ambigu\w*|unclear|could not|cannot)\b", re.I),
+    Verdict.NEEDS_REVIEW: re.compile(r"\b(needs[_ ]review|review|conflict\w*|ambigu\w*|unclear|could not|cannot)\b", re.I),
     Verdict.CANNOT_CHECK: re.compile(r"\b(cannot|could not|not be checked|missing|no contract|not found|unable)\b", re.I),
 }
 
@@ -334,7 +334,10 @@ def needs_hold(state: GraphState) -> bool:
 
 def make_propose_hold(tracer: Tracer) -> Callable[[GraphState], dict]:
     def propose_hold(state: GraphState) -> dict:
-        return {"hold_proposal": build_proposal(state, tracer.run_id), "action_status": "awaiting_approval"}
+        proposal = build_proposal(state, tracer.run_id)
+        tracer.emit("approval", "propose_hold", "requested", invoice_number=proposal.invoice_number,
+                    disputed_amount=proposal.disputed_amount, currency=proposal.currency)
+        return {"hold_proposal": proposal, "action_status": "awaiting_approval"}
     return propose_hold
 
 
@@ -414,6 +417,8 @@ def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: F
                     active_ms=tracer.elapsed_ms, **_end_meta(tracer, final, budget))
         return final
     final.setdefault("action_status", "none")
+    if final.get("verdict") == Verdict.MISMATCH and final.get("hold_proposal") is None:
+        tracer.emit("action", "graph", "skipped", reason="no_action" if needs_hold(final) else "not_overcharge")
     _emit_run_end(tracer, final, budget)
     return final
 
@@ -464,12 +469,23 @@ def open_checkpointer(path: Path | None = None) -> SqliteSaver:
     return SqliteSaver(sqlite3.connect(str(path), check_same_thread=False), serde=checkpoint_serde())
 
 
+def _stranded(tup) -> bool:
+    """Approval saved but the register write did not finish (record_decision failed): retryable by a new decision."""
+    values = tup.checkpoint["channel_values"]
+    return (values.get("approval") is not None and values.get("hold_proposal") is not None
+            and values.get("action_status") == "awaiting_approval")
+
+
 def _pending_tuple(checkpointer, run_id: str):
-    """(latest checkpoint tuple, has a pending interrupt) for a thread, or (None, False) if unknown."""
+    """(latest checkpoint tuple, awaiting a decision) for a thread, or (None, False) if unknown.
+
+    A run awaits a decision when it has a pending approval interrupt, or when a decision was saved but the
+    register write failed (next node record_decision); the latter is only resumed by a fresh decision.
+    """
     tup = checkpointer.get_tuple({"configurable": {"thread_id": run_id}})
     if tup is None:
         return None, False
-    return tup, any(w[1] == "__interrupt__" for w in (tup.pending_writes or []))
+    return tup, any(w[1] == "__interrupt__" for w in (tup.pending_writes or [])) or _stranded(tup)
 
 
 def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str = "local-user", reason: str = "",
@@ -487,6 +503,7 @@ def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str 
         raise ActionRefused("reject needs --reason")
     values = tup.checkpoint["channel_values"]
     proposal: HoldProposal = values["hold_proposal"]
+    register.check_writable()  # ActionRefused before the approval is saved in the checkpoint
     register.records()  # raises RegisterCorrupt before anything is appended
     if decision == "approve":
         other = register.find_held(proposal.vendor, proposal.invoice_number)
@@ -503,9 +520,13 @@ def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str 
     graph = build_graph(load_pack_by_id(values["pack_id"]), llm, tracer, actions=True, checkpointer=checkpointer,
                         register=register)
     config = {"configurable": {"thread_id": run_id}}
+    fresh = {"decision": decision, "by": by, "reason": reason}
     try:
-        final: GraphState = graph.invoke(Command(resume={"decision": decision, "by": by, "reason": reason}),
-                                         config=config)
+        if _stranded(tup):  # an earlier register write failed: replace the saved decision with this one, then write
+            graph.update_state(config, {"approval": fresh}, as_node="await_approval")
+            final: GraphState = graph.invoke(None, config=config)
+        else:
+            final = graph.invoke(Command(resume=fresh), config=config)
     except Exception as exc:
         tracer.emit("error", "graph", type(exc).__name__, error=str(exc)[:300])
         raise

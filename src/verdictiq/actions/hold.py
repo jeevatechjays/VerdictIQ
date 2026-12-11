@@ -79,6 +79,16 @@ class Register:
                 return rec
         return None
 
+    def check_writable(self) -> None:
+        """Raise ActionRefused unless the register folder can be created and the file opened for append."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8"):
+                pass
+        except OSError as exc:
+            raise ActionRefused(f"register {self.path} cannot be written ({exc.strerror or exc}); "
+                                f"the run is still awaiting approval") from exc
+
     def append(self, rec: HoldRecord) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8", newline="\n") as fh:

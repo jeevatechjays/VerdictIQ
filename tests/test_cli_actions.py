@@ -135,3 +135,23 @@ def test_cli_eval_suite_harness_with_actions(dirs, monkeypatch):
     seen.clear()
     runner.invoke(app, ["eval", "--llm", "mock", "--suite", "harness"])
     assert "with_actions" not in seen  # without the flag the call is exactly as before
+
+
+def test_approve_register_oserror_exit_2_then_retry(monkeypatch):
+    from verdictiq.actions.hold import Register
+    run_id = _run_04()
+    real_append = Register.append
+    calls = {"n": 0}
+
+    def flaky(self, rec):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+        real_append(self, rec)
+    monkeypatch.setattr(Register, "append", flaky)
+    res = runner.invoke(app, ["approve", run_id])
+    assert res.exit_code == 2, res.output
+    assert "disk full" in res.output and "Traceback" not in res.output
+    assert run_id in runner.invoke(app, ["pending"]).output
+    res = runner.invoke(app, ["approve", run_id])
+    assert res.exit_code == 0 and "HELD" in res.output, res.output

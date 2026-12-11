@@ -350,6 +350,8 @@ def _decide(run_id: str, decision: str, by: str, reason: str, llm: Optional[str]
                             register=register)
     except (ActionRefused, RegisterCorrupt) as exc:
         _die(str(exc))
+    except OSError as exc:
+        _die(f"could not write the register: {exc}. The run is still awaiting a decision; retry {decision}.")
     finally:
         cp.conn.close()
     p = state["hold_proposal"]

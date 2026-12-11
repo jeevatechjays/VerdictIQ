@@ -100,14 +100,16 @@ def test_approve_in_new_session_writes_held(env, caplog):
     events = load_trace(tracer2.path)
     kinds = [e.kind for e in events]
     assert kinds.count("run_end") == 1 and kinds[-1] == "run_end"
-    assert kinds.index("run_paused") < kinds.index("run_resumed") < kinds.index("approval") < kinds.index("action")
+    pairs = [(e.kind, e.name) for e in events]
+    assert (pairs.index(("approval", "requested")) < kinds.index("run_paused") < kinds.index("run_resumed")
+            < pairs.index(("approval", "granted")) < pairs.index(("action", "written")))
     assert [e.seq for e in events] == list(range(1, len(events) + 1))
     end = events[-1]
     assert end.meta["approval_wait_s"] >= 0
     assert end.meta["action_status"] == "held" and end.meta["recommendation"] == "hold_payment"
     for key in ("tool_steps", "tool_errors", "retries"):
         assert key in end.meta
-    approval = next(e for e in events if e.kind == "approval")
+    approval = next(e for e in events if e.kind == "approval" and e.name != "requested")
     assert approval.name == "granted" and approval.meta["by"] == "alice"
     action = next(e for e in events if e.kind == "action")
     assert action.name == "written" and action.meta["decision"] == "held"
@@ -181,3 +183,92 @@ def test_budget_stop_still_proposes_hold(env):
     assert state["verdict"] == Verdict.MISMATCH
     assert state["action_status"] == "awaiting_approval"
     assert state["hold_proposal"].disputed_amount == pytest.approx(623.04, abs=0.01)
+
+
+def test_approval_requested_event_before_pause(env):
+    state, tracer = _pause(env)
+    events = load_trace(tracer.path)
+    req = [e for e in events if e.kind == "approval" and e.name == "requested"]
+    assert len(req) == 1
+    assert req[0].meta["disputed_amount"] == pytest.approx(state["hold_proposal"].disputed_amount)
+    assert events.index(req[0]) < next(i for i, e in enumerate(events) if e.kind == "run_paused")
+
+
+def _skipped(tracer):
+    return [e for e in tracer.events if e.kind == "action" and e.name == "skipped"]
+
+
+def test_action_skipped_not_overcharge(env):
+    state, tracer = _pause(env, H04)
+    assert state["verdict"] == Verdict.MISMATCH
+    sk = _skipped(tracer)
+    assert len(sk) == 1 and sk[0].meta["reason"] == "not_overcharge"
+
+
+def test_action_skipped_no_action(env):
+    tracer = Tracer(runs_dir=env["runs"])
+    state = run_case(CASE_04, PACK, _llm(), tracer, actions=False)
+    assert state["verdict"] == Verdict.MISMATCH and state["overcharge"] > 0
+    sk = _skipped(tracer)
+    assert len(sk) == 1 and sk[0].meta["reason"] == "no_action"
+
+
+def test_no_action_skipped_event_on_pass_or_proposal(env):
+    _, tracer = _pause(env, CASE_01)
+    assert _skipped(tracer) == []
+    _, tracer = _pause(env)
+    assert _skipped(tracer) == []
+
+
+def test_unwritable_register_refused_before_resume(env, tmp_path):
+    """Preflight: the register cannot be opened, so approve is refused and the run stays paused."""
+    state, tracer = _pause(env)
+    run_id = tracer.run_id
+    blocker = tmp_path / "blocked"
+    blocker.write_text("a file, not a folder")
+    env["reg"] = Register(blocker / "register.jsonl")
+    with pytest.raises(ActionRefused, match="register"):
+        _resume(env, run_id, "approve")
+    assert [p["run_id"] for p in list_pending(env["cp"])] == [run_id]
+    env["reg"] = Register(tmp_path / "holds" / "register.jsonl")
+    final, _ = _resume(env, run_id, "approve")
+    assert final["action_status"] == "held" and len(env["reg"].records()) == 1
+
+
+def test_register_write_failure_then_retry_succeeds(env, monkeypatch):
+    """The append fails after LangGraph saved the approval: the run stays resumable and a fresh approve works."""
+    state, tracer = _pause(env)
+    run_id = tracer.run_id
+    real_append = Register.append
+    calls = {"n": 0}
+
+    def flaky(self, rec):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+        real_append(self, rec)
+    monkeypatch.setattr(Register, "append", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        _resume(env, run_id, "approve", by="alice")
+    assert env["reg"].records() == []
+    assert [p["run_id"] for p in list_pending(env["cp"])] == [run_id]
+    final, tracer2 = _resume(env, run_id, "approve", by="bob")
+    assert final["action_status"] == "held"
+    recs = env["reg"].records()
+    assert len(recs) == 1 and recs[0].decision == "held" and recs[0].by == "bob"  # the fresh decision, not the stale one
+    assert list_pending(env["cp"]) == []
+    with pytest.raises(ActionRefused, match="not awaiting approval"):
+        _resume(env, run_id, "approve")
+    assert len(env["reg"].records()) == 1
+
+
+def test_register_write_failure_then_reject_on_retry(env, monkeypatch):
+    state, tracer = _pause(env)
+    run_id = tracer.run_id
+    monkeypatch.setattr(Register, "append", lambda self, rec: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        _resume(env, run_id, "approve")
+    monkeypatch.undo()
+    final, _ = _resume(env, run_id, "reject", reason="vendor called")
+    recs = env["reg"].records()
+    assert final["action_status"] == "rejected" and len(recs) == 1 and recs[0].decision == "rejected"

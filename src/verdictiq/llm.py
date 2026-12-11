@@ -13,6 +13,7 @@ SubAPI rules we follow (see DECISIONS.md):
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import time
@@ -159,8 +160,9 @@ class BaseLLM:
             except LLMTransient as exc:
                 if attempt >= max_attempts:
                     raise LLMError(f"{exc.reason}: retries exhausted ({attempt} attempts)") from None
-                if exc.reason == "rate_limited" and exc.retry_after is not None:
-                    wait = min(exc.retry_after, 60.0)
+                if (exc.reason == "rate_limited" and exc.retry_after is not None
+                        and math.isfinite(exc.retry_after)):
+                    wait = min(max(exc.retry_after, 0.0), 60.0)  # a negative Retry-After must not reach sleep()
                 else:
                     wait = backoff_s(attempt)
                 self._check_wait(wait, context)  # a retry must not outlive the wall-time cap
