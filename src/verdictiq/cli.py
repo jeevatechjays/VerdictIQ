@@ -132,9 +132,12 @@ def _fail_unreachable(exc: LLMUnavailable) -> None:
 
 @app.command()
 def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = typer.Option(..., "--case"),
-        llm: Optional[str] = LLM_OPT) -> None:
+        llm: Optional[str] = LLM_OPT,
+        fault: Optional[str] = typer.Option(None, "--fault", help="inject faults for failure tests, e.g. "
+                                            "find_amendment=raise;llm=timeout:1 (overrides VERDICTIQ_FAULTS)")) -> None:
     """Check one case and stream the trace live, ending with the verdict panel."""
     from .graph import run_case
+    from .harness.faults import parse_faults
     from .models import Verdict
     from pydantic import ValidationError
 
@@ -143,6 +146,10 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
     _check_pack(pack)
     _check_llm_mode(llm)
     case_dir = _case_dir(pack, case)
+    try:
+        faults = parse_faults(fault if fault is not None else get_settings().faults)
+    except ValueError as exc:
+        _die(f"Invalid --fault / VERDICTIQ_FAULTS: {exc}")
     try:
         load_case(case_dir)  # validate the case data up front: a clean message instead of a stack trace
     except (CaseLoadError, ValidationError) as exc:
@@ -154,7 +161,7 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
     tracer = Tracer(on_event=rich_printer(console))
     console.rule(f"VerdictIQ · {case_dir.name} · pack {pack} · llm {client.name}" + (f" ({settings.model})" if client.name != "mock" else ""))
     try:
-        state = run_case(case_dir, load_pack_by_id(pack), client, tracer)
+        state = run_case(case_dir, load_pack_by_id(pack), client, tracer, faults=faults)
     except LLMUnavailable as exc:
         _fail_unreachable(exc)
     except (CaseLoadError, ValidationError) as exc:

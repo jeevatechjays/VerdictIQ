@@ -22,6 +22,7 @@ import openai
 from pydantic import BaseModel, ValidationError
 
 from .config import Settings
+from .harness.faults import Faults
 from .trace import Tracer
 
 T = TypeVar("T", bound=BaseModel)
@@ -87,6 +88,7 @@ class BaseLLM:
         self.calls_made: int = 0
         # Events raised inside _chat (e.g. 429 retries); complete_json flushes them to the tracer.
         self._pending_events: list[dict[str, Any]] = []
+        self.faults: Faults = Faults()  # injected LLM faults (VERDICTIQ_FAULTS / --fault); empty by default
 
     def reset_budget(self) -> None:
         """Start a new run: zero the per-run call counter."""
@@ -112,6 +114,11 @@ class BaseLLM:
         max_attempts = max(1, self.settings.max_retries)
         for attempt in range(1, max_attempts + 1):
             try:
+                fault = self.faults.next_llm_fault()
+                if fault == "timeout":
+                    raise LLMTransient("injected fault: timeout", "timeout")
+                if fault == "http500":
+                    raise LLMTransient("injected fault: HTTP 500", "http_5xx")
                 return self._chat(messages, model=model, json_mode=json_mode, context=context)
             except LLMTransient as exc:
                 if attempt >= max_attempts:

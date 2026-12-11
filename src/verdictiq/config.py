@@ -25,6 +25,7 @@ class Settings:
     timeout_s: float = 150.0          # VERDICTIQ_LLM_TIMEOUT_S
     max_retries: int = 3              # VERDICTIQ_LLM_MAX_RETRIES: total attempts per LLM call
     max_llm_calls: int = 12           # VERDICTIQ_MAX_LLM_CALLS: per-run LLM call budget
+    faults: str = ""                  # VERDICTIQ_FAULTS: fault injection spec (tests / manual checks only)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -54,4 +55,5 @@ def get_settings(llm_mode: str | None = None) -> Settings:
         timeout_s=_env_float("VERDICTIQ_LLM_TIMEOUT_S", 150.0),
         max_retries=_env_int("VERDICTIQ_LLM_MAX_RETRIES", 3),
         max_llm_calls=_env_int("VERDICTIQ_MAX_LLM_CALLS", 12),
+        faults=os.getenv("VERDICTIQ_FAULTS", ""),
     )

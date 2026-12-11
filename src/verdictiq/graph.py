@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from .adapters.facts_json import documents, facts, load_case
 from .agent.investigate import Investigation, Investigator
+from .harness.faults import Faults
 from .llm import BaseLLM, LLMError
 from .models import CaseBundle, Contract, Evidence, RuleResult, Verdict
 from .recommend import Recommendation, recommend
@@ -334,8 +335,9 @@ def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer):
     return g.compile()
 
 
-def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer) -> GraphState:
+def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: Faults | None = None) -> GraphState:
     tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name})
+    llm.faults = faults or Faults()  # the Investigator reads tool faults from here; _chat_with_retry the LLM queue
     if hasattr(llm, "reset_budget"):
         llm.reset_budget()  # per-invoice cap on LLM calls (VERDICTIQ_MAX_LLM_CALLS)
     graph = build_graph(pack, llm, tracer)

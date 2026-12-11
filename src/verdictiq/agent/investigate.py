@@ -58,7 +58,13 @@ class Investigator:
                  budget: Any = None, faults: Any = None):
         self.bundle, self.contract, self.tol = bundle, contract, tolerance_pct
         self.llm, self.tracer = llm, tracer
-        self.budget, self.faults = budget, faults  # used from Tasks 5 and 6
+        # Default to the run's objects on the LLM (run_case sets them), so the graph need not thread them through.
+        self.budget = budget if budget is not None else getattr(llm, "budget", None)
+        self.faults = faults if faults is not None else getattr(llm, "faults", None)
+
+    def _run(self, tool: str, args: Any, ctx: ToolContext) -> InvestigationStep | ToolError:
+        fault = self.faults.tool_fault(tool) if self.faults is not None else None
+        return run_tool(TOOLS[tool], args, ctx, fault=fault)
 
     def investigate(self, result: RuleResult) -> Investigation:
         inv = self.bundle.invoice
@@ -101,14 +107,14 @@ class Investigator:
                 break
             seen.add(sig)
             checked = validate_call(tool, args, ctx)
-            out = checked if isinstance(checked, ToolError) else run_tool(TOOLS[tool], checked, ctx)
+            out = checked if isinstance(checked, ToolError) else self._run(tool, checked, ctx)
             if isinstance(out, ToolError):
                 self._record_error(out, tool, args, decision.reason, n, result, steps)
                 errors[tool] = errors.get(tool, 0) + 1
                 if errors[tool] >= 2:
                     disabled.add(tool)
                 continue
-            errors[tool] = 0
+            errors[tool] = 0  # only here: validate_call AND run_tool both succeeded
             succeeded.add(tool)
             out.step, out.reason, out.args = n, decision.reason, args
             steps.append(out)
@@ -156,7 +162,7 @@ class Investigator:
             spec = TOOLS[tool]
             # A rule with no line cannot satisfy `line_id: str`; build the args unvalidated, as in Week 1.
             checked = spec.args_model.model_construct(**good) if result.line_id is None else validate_call(tool, good, ctx)
-            out = checked if isinstance(checked, ToolError) else run_tool(spec, checked, ctx)
+            out = checked if isinstance(checked, ToolError) else self._run(tool, checked, ctx)
             if isinstance(out, ToolError):
                 self._record_error(out, tool, good, why, n, result, steps)
                 return "error"  # a deterministic tool failed: a person must review, never a PASS

@@ -80,6 +80,12 @@ def test_tool_disabled_after_two_errors():
     assert "find_amendment" in llm.calls[1]["user"]["remaining_tools"]
     assert "find_amendment" not in llm.calls[2]["user"]["remaining_tools"]
     assert llm.calls[2]["user"]["remaining_tools"][-1] == "conclude"
+    # The third call names the disabled tool: the loop ends there with `tool_disabled`, no fourth model call.
+    assert len(llm.calls) == 3
+    kinds = [(e.kind, e.name) for e in tracer.events]
+    disabled_at = kinds.index(("decision", "tool_disabled"))
+    assert ("decision", "fallback_completion") in kinds[disabled_at + 1:]
+    assert not any(k == ("llm_call", "investigate") for k in kinds[disabled_at:])
     assert state["verdict"] == Verdict.PASS_EXPLAINED  # the fallback ran it with good args
     assert any(e.kind == "tool_call" and e.name == "find_amendment" and e.meta.get("mode") == "fallback"
                for e in tracer.events)
@@ -116,7 +122,32 @@ def test_fallback_runs_for_result_without_line():
     inv = Investigator(bundle, contract, 2.0, llm, Tracer(write=False)).investigate(lineless)
     assert [s.action for s in inv.steps if s.outcome != "concluded"] == \
         ["find_amendment", "find_credit_note", "apply_tolerance"]
-    assert inv.resolution in ("unexplained", "explained")
+    # Exactly unexplained: with no line, no amendment/credit note/tolerance can match, so all three tools run
+    # (an "explained" outcome would have stopped the fallback before apply_tolerance).
+    assert inv.resolution == "unexplained"
+
+
+def test_error_counter_resets_only_after_run_tool_succeeds():
+    """Valid args that pass validate_call but fail in run_tool still count: two in a row disable the tool."""
+    from verdictiq.harness.faults import parse_faults
+
+    def policy(purpose, ctx):
+        if purpose != "investigate":
+            return {"explanation": ""}
+        n = len(ctx["steps"])
+        args = {"invoice_number": ctx["invoice_number"]}
+        if n == 0:
+            args["line_id"] = ctx["line_id"]  # a different (still valid) signature, so no loop stop
+        return {"tool": "find_credit_note", "args": args}
+
+    llm = RecordingLLM(policy)
+    tracer = Tracer(write=False)
+    state = run_case(CASES["case_14"], PACK, llm, tracer, faults=parse_faults("find_credit_note=raise"))
+    errors = [e for e in tracer.events if e.kind == "tool_error" and e.name == "find_credit_note"]
+    assert [e.meta["error_type"] for e in errors][:2] == ["tool_failed", "tool_failed"]
+    assert "find_credit_note" not in llm.calls[2]["user"]["remaining_tools"]
+    assert any(e.name == "tool_disabled" for e in tracer.events)
+    assert state["verdict"] == Verdict.NEEDS_REVIEW  # the fallback's run also fails: a person reviews, never a PASS
 
 
 @pytest.mark.parametrize("case", ["case_04", "case_12", "case_14"])
