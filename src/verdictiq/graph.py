@@ -235,7 +235,7 @@ _NEGATIVE = re.compile(r"\b(overcharg\w*|overbill\w*|mismatch\w*|discrepanc\w*|e
 _REQUIRED = {
     Verdict.MISMATCH: re.compile(r"\b(overcharg\w*|overbill\w*|mismatch\w*|exceed\w*|fail\w*|discrepanc\w*|"
                                  r"does not match|incorrect|wrong|duplicate|outside)\b", re.I),
-    Verdict.NEEDS_REVIEW: re.compile(r"\b(review|conflict\w*|ambigu\w*|unclear|could not|cannot)\b", re.I),
+    Verdict.NEEDS_REVIEW: re.compile(r"\b(needs[_ ]review|review|conflict\w*|ambigu\w*|unclear|could not|cannot)\b", re.I),
     Verdict.CANNOT_CHECK: re.compile(r"\b(cannot|could not|not be checked|missing|no contract|not found|unable)\b", re.I),
 }
 

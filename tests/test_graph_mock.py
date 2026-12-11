@@ -179,3 +179,19 @@ def test_harness_recommendations_match_expected(case_dir):
     exp = load_expected(case_dir)
     assert exp.expected_recommendation_kind is not None
     assert state["recommendation"].kind == exp.expected_recommendation_kind
+
+
+def test_needs_review_template_passes_its_own_guard():
+    """q11: the template explanation for NEEDS_REVIEW must not be rejected as contradicting the verdict."""
+    from verdictiq.graph import consistent_with_verdict, template_explanation
+    q11 = Path(__file__).resolve().parents[1] / "data" / "cases" / "freight_qa" / "q11_currency_eur_vs_usd"
+    state, tracer = _run(q11)
+    assert state["verdict"] == Verdict.NEEDS_REVIEW
+    assert consistent_with_verdict(template_explanation(state), Verdict.NEEDS_REVIEW)
+    assert not [e for e in tracer.events if e.name == "fallback_template" and "contradicted" in str(e.output)]
+
+
+def test_needs_review_guard_still_rejects_contradicting_text():
+    from verdictiq.graph import consistent_with_verdict
+    assert not consistent_with_verdict("Invoice INV-1 is compliant and can be paid.", Verdict.NEEDS_REVIEW)
+    assert not consistent_with_verdict("Invoice INV-1: NEEDS_REVIEW. It is OK to pay.", Verdict.NEEDS_REVIEW)
