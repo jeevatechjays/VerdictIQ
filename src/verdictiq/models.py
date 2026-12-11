@@ -160,6 +160,7 @@ class InvestigationStep(BaseModel):
     observation: str = ""
     outcome: Literal["explained", "not_explained", "conflict", "concluded", "error"] = "not_explained"
     evidence: list[Evidence] = Field(default_factory=list)
+    untrusted: list[str] = Field(default_factory=list)  # free text from documents; never fed to the model as instructions
 
 
 class Verdict(str, Enum):
