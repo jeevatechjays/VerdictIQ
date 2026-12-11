@@ -151,19 +151,19 @@ class BaseLLM:
                 raise
             except LLMError as exc:
                 self._flush_events(tracer, node)
-                tracer.emit("llm_call", node, purpose, input=user, error=str(exc),
+                tracer.emit("llm_call", node, purpose, input=user, prompt_chars=len(user), error=str(exc),
                             latency_ms=(time.perf_counter() - t0) * 1000, model=model, llm=self.name)
                 raise
             self._flush_events(tracer, node)
             ms = (time.perf_counter() - t0) * 1000
             try:
                 parsed = schema.model_validate(extract_json(text))
-                tracer.emit("llm_call", node, purpose, input=user, output=text, tokens_in=tin, tokens_out=tout,
+                tracer.emit("llm_call", node, purpose, input=user, prompt_chars=len(user), output=text, tokens_in=tin, tokens_out=tout,
                             latency_ms=ms, cost_usd=self.cost(tin, tout), model=model, llm=self.name, attempt=attempt)
                 return parsed
             except (json.JSONDecodeError, ValidationError) as exc:
                 last_err = f"invalid JSON for {schema.__name__}: {str(exc)[:200]}"
-                tracer.emit("llm_call", node, purpose, input=user, output=text, tokens_in=tin, tokens_out=tout,
+                tracer.emit("llm_call", node, purpose, input=user, prompt_chars=len(user), output=text, tokens_in=tin, tokens_out=tout,
                             latency_ms=ms, cost_usd=self.cost(tin, tout), error=last_err, model=model,
                             llm=self.name, attempt=attempt)
                 messages = messages + [

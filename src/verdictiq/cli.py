@@ -176,6 +176,8 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
     for inv in state.get("investigations", []):
         body.add_row("Investigation", f"{inv.rule_id}/{inv.line_id} → {inv.resolution} "
                      f"({len(inv.steps)} steps: {', '.join(s.action for s in inv.steps)})")
+    for w in state.get("warnings", []):
+        body.add_row("[yellow]Warnings[/yellow]", escape(w))
     body.add_row("Explanation", f"{state.get('explanation', '')} [dim]({state.get('explanation_source')})[/dim]")
     body.add_row("Totals", f"{tracer.llm_calls} LLM calls · {tracer.tokens_in}+{tracer.tokens_out} tokens · "
                  f"{tracer.elapsed_ms:.0f} ms · est. ${tracer.cost_usd:.4f} (API-equivalent)")
