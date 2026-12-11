@@ -37,6 +37,11 @@ class Settings:
     timeout_s: float = 150.0          # VERDICTIQ_LLM_TIMEOUT_S
     max_retries: int = 3              # VERDICTIQ_LLM_MAX_RETRIES: total attempts per LLM call
     max_llm_calls: int = 12           # VERDICTIQ_MAX_LLM_CALLS: per-run LLM call budget
+    max_steps: int = 4                # VERDICTIQ_MAX_STEPS: tool steps per investigation
+    max_run_steps: int = 12           # VERDICTIQ_MAX_RUN_STEPS: tool steps per run
+    max_cost_usd: float = 0.10        # VERDICTIQ_MAX_COST_USD: estimated $ per run
+    max_run_seconds: float = 300.0    # VERDICTIQ_MAX_RUN_SECONDS: wall time per run
+    faults: str = ""                  # VERDICTIQ_FAULTS: fault injection spec (tests / manual checks only)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -66,4 +71,9 @@ def get_settings(llm_mode: str | None = None) -> Settings:
         timeout_s=_env_float("VERDICTIQ_LLM_TIMEOUT_S", 150.0),
         max_retries=_env_int("VERDICTIQ_LLM_MAX_RETRIES", 3),
         max_llm_calls=_env_int("VERDICTIQ_MAX_LLM_CALLS", 12),
+        max_steps=_env_int("VERDICTIQ_MAX_STEPS", 4),
+        max_run_steps=_env_int("VERDICTIQ_MAX_RUN_STEPS", 12),
+        max_cost_usd=_env_float("VERDICTIQ_MAX_COST_USD", 0.10),
+        max_run_seconds=_env_float("VERDICTIQ_MAX_RUN_SECONDS", 300.0),
+        faults=os.getenv("VERDICTIQ_FAULTS", ""),
     )

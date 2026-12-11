@@ -97,7 +97,6 @@ def test_show_trace_renders_paused_and_approval_kinds():
 
 
 def test_show_trace_renders_new_kinds():
-    pytest.importorskip("verdictiq.harness.faults")  # --fault arrives with Task 5
     res = runner.invoke(app, ["run", "--case", "case_12", "--llm", "mock", "--fault", "find_amendment=raise"])
     assert res.exit_code == 0, res.output
     m = re.search(r"Trace file: .*?([^/\\\s]+\.jsonl)", res.output)

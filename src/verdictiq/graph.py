@@ -21,6 +21,8 @@ from pydantic import BaseModel
 from .actions.hold import ActionRefused, HoldProposal, HoldRecord, Register, build_proposal
 from .adapters.facts_json import documents, facts, load_case
 from .agent.investigate import Investigation, Investigator
+from .harness.budget import RunBudget
+from .harness.faults import Faults
 from .llm import BaseLLM, LLMError
 from .models import CaseBundle, Contract, Evidence, RuleResult, Verdict
 from .recommend import Recommendation, recommend
@@ -53,6 +55,7 @@ class GraphState(TypedDict, total=False):
     approval: dict  # the resume value: {"decision": "approve"|"reject", "by": str, "reason": str}
     tokens: int
     cost_usd: float
+    warnings: list[str]
 
 
 class ReportOut(BaseModel):
@@ -184,7 +187,8 @@ def verdict(state: GraphState) -> dict:
     else:
         v = Verdict.PASS
     flagged = sorted({r.rule_id for r in results if r.status in ("fail", "needs_review")})
-    return {"verdict": v, "failed_rules": flagged,
+    warnings = list(dict.fromkeys(w for i in state.get("investigations", []) for w in i.warnings))
+    return {"verdict": v, "failed_rules": flagged, "warnings": warnings,
             "overcharge": round(sum(over_by_line.values()), 2) if v == Verdict.MISMATCH else 0.0,
             "potential_overcharge": round(sum(potential.values()), 2) if v == Verdict.NEEDS_REVIEW else 0.0,
             "evidence": evidence}
@@ -303,6 +307,7 @@ def make_report(llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
             "overcharge": state.get("overcharge", 0.0),
             "potential_overcharge_pending_review": state.get("potential_overcharge", 0.0),
             "note": state.get("connect_note", ""),
+            "warnings": state.get("warnings", []),
         }
         evidence_text = json.dumps(payload, default=str)
         try:
@@ -388,11 +393,12 @@ def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer, *, actions: bool = Fal
     return g.compile(checkpointer=checkpointer or InMemorySaver(serde=checkpoint_serde()))
 
 
-def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, *, actions: bool = False, checkpointer=None,
-             register: Register | None = None) -> GraphState:
+def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: Faults | None = None, *,
+             actions: bool = False, checkpointer=None, register: Register | None = None) -> GraphState:
     tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name})
-    if hasattr(llm, "reset_budget"):
-        llm.reset_budget()  # per-invoice cap on LLM calls (VERDICTIQ_MAX_LLM_CALLS)
+    llm.faults = faults or Faults()  # the Investigator reads tool faults from here; _chat_with_retry the LLM queue
+    budget = RunBudget.from_settings(llm.settings)  # every per-run cap (steps, LLM calls, cost, wall time)
+    llm.reset_budget(budget)  # the Investigator reads the budget from the LLM, like the faults
     graph = build_graph(pack, llm, tracer, actions=actions, checkpointer=checkpointer, register=register)
     config = {"configurable": {"thread_id": tracer.run_id}}
     try:
@@ -405,10 +411,10 @@ def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, *, action
     if final.pop("__interrupt__", None):
         final["action_status"] = "awaiting_approval"
         tracer.emit("run_paused", "graph", final["verdict"].value, output=_end_output(final),
-                    active_ms=tracer.elapsed_ms, **_end_meta(tracer, final))
+                    active_ms=tracer.elapsed_ms, **_end_meta(tracer, final, budget))
         return final
     final.setdefault("action_status", "none")
-    _emit_run_end(tracer, final)
+    _emit_run_end(tracer, final, budget)
     return final
 
 
@@ -417,18 +423,19 @@ def _end_output(final: GraphState) -> dict:
             "overcharge": final.get("overcharge", 0.0)}
 
 
-def _end_meta(tracer: Tracer, final: GraphState) -> dict:
+def _end_meta(tracer: Tracer, final: GraphState, budget: RunBudget | None = None) -> dict:
     """Totals counted from the trace events (both sessions for a resumed run)."""
     rec = final.get("recommendation")
     return {"total_tokens": tracer.tokens, "total_cost_usd": tracer.cost_usd, "llm_calls": tracer.llm_calls,
             "tool_steps": tracer.count("tool_call"), "tool_errors": tracer.count("tool_error"),
             "retries": tracer.count("retry"), "action_status": final.get("action_status", "none"),
-            "recommendation": rec.kind if rec is not None else None}
+            "recommendation": rec.kind if rec is not None else None,
+            **({"budget": budget.usage()} if budget is not None else {})}
 
 
-def _emit_run_end(tracer: Tracer, final: GraphState, **extra: Any) -> None:
+def _emit_run_end(tracer: Tracer, final: GraphState, budget: RunBudget | None = None, **extra: Any) -> None:
     tracer.emit("run_end", "graph", final["verdict"].value, output=_end_output(final),
-                latency_ms=tracer.elapsed_ms, **_end_meta(tracer, final), **extra)
+                latency_ms=tracer.elapsed_ms, **_end_meta(tracer, final, budget), **extra)
 
 
 # --- checkpoints, resume and pending list ------------------------------------------------
@@ -490,6 +497,9 @@ def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str 
     wait_s = round((now - datetime.fromisoformat(paused.ts)).total_seconds(), 3) if paused else None
     tracer.emit("run_resumed", "graph", run_id)
     tracer.emit("approval", "await_approval", "granted" if decision == "approve" else "rejected", by=by, reason=reason)
+    llm.faults = Faults()
+    budget = RunBudget.from_settings(llm.settings)  # the resumed session gets its own caps (no model call is expected)
+    llm.reset_budget(budget)
     graph = build_graph(load_pack_by_id(values["pack_id"]), llm, tracer, actions=True, checkpointer=checkpointer,
                         register=register)
     config = {"configurable": {"thread_id": run_id}}
@@ -501,7 +511,7 @@ def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str 
         raise
     final.pop("__interrupt__", None)
     final["tokens"], final["cost_usd"] = tracer.tokens, tracer.cost_usd
-    _emit_run_end(tracer, final, approval_wait_s=wait_s)
+    _emit_run_end(tracer, final, budget, approval_wait_s=wait_s)
     return final
 
 

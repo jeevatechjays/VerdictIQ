@@ -1,7 +1,6 @@
 """Payment hold end to end: graph pause (LangGraph interrupt), SQLite checkpoint, resume in a new session, register."""
 from __future__ import annotations
 
-import dataclasses
 import logging
 from pathlib import Path
 
@@ -175,13 +174,10 @@ def test_list_pending(env):
 
 def test_budget_stop_still_proposes_hold(env):
     """A budget stop mid-run still ends in the deterministic MISMATCH and a hold proposal."""
-    try:  # Task 6 cost cap: $0.09 per call against a $0.10 cap
-        llm = _llm(tokens=(20000, 2000))
-    except TypeError:  # before Task 6: the per-run LLM call cap gives the same budget stop path
-        llm = MockLLM(dataclasses.replace(get_settings("mock"), max_llm_calls=1))
+    llm = _llm(tokens=(20000, 2000))  # ~$0.09 per call against the default $0.10 cost cap
     state, tracer = _pause(env, llm=llm)
-    assert any(e.kind in ("budget_stop", "error") and "budget" in (e.name + str(e.error)) for e in tracer.events) \
-        or any(e.kind == "budget_stop" for e in tracer.events)
+    stops = [e for e in tracer.events if e.kind == "budget_stop"]
+    assert stops and stops[0].meta["cap"] == "cost"
     assert state["verdict"] == Verdict.MISMATCH
     assert state["action_status"] == "awaiting_approval"
     assert state["hold_proposal"].disputed_amount == pytest.approx(623.04, abs=0.01)

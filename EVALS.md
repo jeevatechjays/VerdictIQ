@@ -47,3 +47,57 @@ Reports are written to `evals/reports/`.
 - Trajectory checks: did the agent take sensible actions in a sensible order, within the step cap.
 - Weakened-agent check: disable `investigate`. False alarms must rise. If they do not, the set does not test the agent.
 - Prompt-injection cases (instructions hidden in invoice notes).
+
+---
+
+# Week 2 additions
+
+## Suites
+
+51 cases in 3 suites: golden 15, qa 25, harness 11. The harness suite is `data/cases/freight_harness/` (h01 to h11). Expected keys were written before running. Harness cases add optional `expected_action` (`payment_hold` or null) and `expected_recommendation_kind`.
+
+```bash
+verdictiq eval --suite harness --llm mock        # 11 harness cases
+verdictiq eval --suite harness                   # real model
+verdictiq eval --with-actions                    # also check hold proposals
+verdictiq eval                                   # all 51 cases
+```
+
+`eval` runs with `--no-action` by default, so latency never includes waiting for a human. `--with-actions` asserts "a hold is proposed if and only if the key expects one". It never approves.
+
+## Failure categories
+
+`evals/categorize.py` labels each failed or degraded run from its trace. A run can have more than one label.
+
+| Category | Meaning | Trace signal |
+|---|---|---|
+| `wrong_tool` | The model asked for a tool that does not exist. | `tool_error` with `unknown_tool` |
+| `bad_arguments` | Tool args failed the schema or semantic checks. | `tool_error` with `invalid_args` |
+| `gave_up_early` | The model stopped while a tool still held the explanation. The fallback found it. | `fallback_completion`, then a tool result `[explained]` |
+| `looped` | The same tool and args were repeated. | `loop_detected` |
+| `hallucinated` | The explanation was ungrounded or contradicted the verdict, so the template was used. | `fallback_template` with "ungrounded" or "contradicted" |
+| `budget_stop` | A run cap was hit. | `budget_stop` |
+| `infra` | A timeout, 5xx or dropped connection. | `retry`, or an error with "timed out" or "HTTP 5" |
+
+Note: the mock q11 `hallucinated` count is the known guard strictness for NEEDS_REVIEW, not a real hallucination (see DECISIONS.md, "Monday's findings").
+
+## New metrics
+
+- **`action_accuracy`**: share of cases where the hold proposal matches `expected_action` (proposal if and only if expected).
+- **`recommendation_accuracy`**: share of cases where the recommendation kind matches `expected_recommendation_kind`.
+- **Cost**: average and p95 cost per case, API-equivalent, from the trace.
+- **Latency**: average and p95 per case.
+- **Tool errors and retries**: counts per run from the trace.
+- **Failure-category table**: counts per category.
+
+## Week 2 results
+
+Real model, 51 cases, 2026-12-11.
+
+| Metric | Value |
+|---|---|
+| Verdict accuracy | {{REAL_ACCURACY}} |
+| Avg / p95 cost per case | {{AVG_COST}} / {{P95_COST}} |
+| Avg / p95 latency per case | {{AVG_LATENCY}} / {{P95_LATENCY}} |
+
+Gate: 100% verdict accuracy and 0% false alarms on all 51 cases.

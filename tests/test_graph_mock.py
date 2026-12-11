@@ -96,7 +96,7 @@ def test_early_conclude_cannot_hide_mismatch():
 
 def test_report_falls_back_when_numbers_invented():
     llm = MockLLM(get_settings("mock"), policy=lambda p, c: {"explanation": "Overcharged by 99999.99 dollars."} if p == "report"
-                  else {"action": "conclude"})
+                  else {"tool": "conclude", "args": {"reason": "done"}})
     state, _ = _run(next(c for c in CASES if c.name == "case_04"), llm=llm)
     assert state["explanation_source"] == "template"
     assert "99999.99" not in state["explanation"]
