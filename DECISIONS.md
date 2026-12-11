@@ -44,6 +44,8 @@ Why:
 - **OpenAI Agents SDK.** Implicit loop, Responses-API-first, and relies on native tool calling. SubAPI only emulates tool calling and does not support the Responses API.
 - **CrewAI.** Built for multi-agent roles. We do not need roles.
 
+**Link to raw-loop lessons.** See "2026-12-04 — Raw-loop lessons". The raw loop showed what we would hand-build: state carried by hand, hand-made tracing, and nested `if`s for branching. That is why we chose an explicit graph (named steps, conditional edges, one trace wrapper) and an interrupt for the Week 2 pause.
+
 **Consequences.** Honest note: SubAPI gives us no native tools, so LangGraph's value here is the explicit graph, branching and interrupts, not "agent magic". The agent loop itself is our own code inside the `investigate` node.
 
 ---
@@ -116,6 +118,8 @@ Why:
 - **Honest note:** the graph version is not shorter (graph.py + investigate.py ≈ 450 lines). The rules, actions and precedence are plain Python either way. LangGraph buys named, traceable steps and a place for the Week 2 interrupt, not less code.
 
 **Consequences.** We have a fair baseline for the Week 1 reflection.
+
+**Link to framework decision.** See "2026-12-04 — Framework: LangGraph + Pydantic". Hand-carried `history` -> explicit graph state. Per-call `tracer.emit` -> one node wrapper for tracing. Nested `if`s -> two conditional edges. The raw loop has no place to pause, which is why the Week 2 approval gate relies on LangGraph interrupts.
 
 ---
 
