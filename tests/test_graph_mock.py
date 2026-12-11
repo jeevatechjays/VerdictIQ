@@ -155,3 +155,27 @@ def test_numbers_grounded_and_extract_json():
 
 def test_graph_compiles():
     assert build_graph(PACK, MockLLM(get_settings("mock")), Tracer(write=False)) is not None
+
+
+HARNESS = list_cases("freight_ratecard", "harness")
+
+
+@pytest.mark.parametrize("case_dir", HARNESS, ids=[c.name for c in HARNESS])
+def test_harness_actions_match_expected(case_dir):
+    """actions=True (in-memory checkpointer, never resumed): a hold is proposed exactly when the key says so."""
+    tracer = Tracer(write=False)
+    state = run_case(case_dir, PACK, MockLLM(get_settings("mock")), tracer, actions=True)
+    exp = load_expected(case_dir)
+    assert (state.get("hold_proposal") is not None) == (exp.expected_action == "payment_hold")
+    assert state["action_status"] == ("awaiting_approval" if exp.expected_action == "payment_hold" else "none")
+    if exp.expected_action == "payment_hold":
+        assert state["hold_proposal"].disputed_amount == pytest.approx(exp.expected_overcharge, abs=1.0)
+        assert tracer.events[-1].kind == "run_paused"
+
+
+@pytest.mark.parametrize("case_dir", HARNESS, ids=[c.name for c in HARNESS])
+def test_harness_recommendations_match_expected(case_dir):
+    state, _ = _run(case_dir)
+    exp = load_expected(case_dir)
+    assert exp.expected_recommendation_kind is not None
+    assert state["recommendation"].kind == exp.expected_recommendation_kind

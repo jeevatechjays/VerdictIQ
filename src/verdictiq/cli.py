@@ -42,7 +42,7 @@ app = typer.Typer(add_completion=False, help="Extraction reads your documents. V
                   pretty_exceptions_enable=False)
 console = Console()
 LLM_MODES = ("subapi", "mock")
-SUITES = ("golden", "qa", "all")
+SUITES = ("golden", "qa", "harness", "all")
 
 LLM_OPT = typer.Option(None, "--llm", help="subapi (default, real model via SubAPI) or mock (deterministic, offline)")
 VERDICT_STYLE = {Verdict.PASS: "green", Verdict.PASS_EXPLAINED: "green", Verdict.MISMATCH: "red",
@@ -220,7 +220,9 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
 @app.command("eval")
 def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Optional[str] = LLM_OPT,
              case: Optional[list[str]] = typer.Option(None, "--case", help="limit to these case ids"),
-             suite: str = typer.Option("all", "--suite", help="golden, qa, harness or all")) -> None:
+             suite: str = typer.Option("all", "--suite", help="golden, qa, harness or all"),
+             with_actions: bool = typer.Option(False, "--with-actions",
+                                               help="also score payment-hold proposals (never approves)")) -> None:
     """Run all cases, compare with expected.json, print metrics and write evals/reports/."""
     from evals.run_evals import run_evals
     if suite not in SUITES:
@@ -229,7 +231,9 @@ def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Option
     _check_llm_mode(llm)
     try:
         import inspect
-        if "suite" in inspect.signature(run_evals).parameters:
+        if with_actions:
+            report = run_evals(pack, llm, cases=case, console=console, suite=suite, with_actions=True)
+        elif "suite" in inspect.signature(run_evals).parameters:
             report = run_evals(pack, llm, cases=case, console=console, suite=suite)
         elif suite != "all":  # older run_evals without suites
             _die(f"--suite {suite} is not supported by this version of evals/run_evals.py")

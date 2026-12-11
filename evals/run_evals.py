@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import statistics
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +32,25 @@ INNOCENT = {Verdict.PASS, Verdict.PASS_EXPLAINED}
 
 
 def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, cases: list[str] | None = None,
-              console: Console | None = None, write_report: bool = True, suite: str = "all") -> dict[str, Any]:
+              console: Console | None = None, write_report: bool = True, suite: str = "all",
+              with_actions: bool = False) -> dict[str, Any]:
+    """with_actions=True runs every case with actions=True on a throwaway checkpointer and register. It never
+    resumes, so nothing is ever approved; each row gains action / action_ok and the summary action_accuracy."""
+    if with_actions:
+        from verdictiq.actions.hold import Register
+        from verdictiq.graph import open_checkpointer
+        with tempfile.TemporaryDirectory(prefix="verdictiq-eval-") as tmp:
+            cp = open_checkpointer(Path(tmp) / "checkpoints.sqlite")
+            try:
+                return _run_evals(pack_id, llm_mode, cases, console, write_report, suite,
+                                  {"actions": True, "checkpointer": cp, "register": Register(Path(tmp) / "register.jsonl")})
+            finally:
+                cp.conn.close()
+    return _run_evals(pack_id, llm_mode, cases, console, write_report, suite, None)
+
+
+def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, console: Console | None,
+               write_report: bool, suite: str, action_kw: dict[str, Any] | None) -> dict[str, Any]:
     console = console or Console()
     settings = get_settings(llm_mode)
     llm = make_llm(settings)
@@ -48,15 +67,16 @@ def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, ca
         tracer = Tracer(run_id=f"eval-{datetime.now():%Y%m%d-%H%M%S}-{case_dir.name}")
         t0 = time.perf_counter()
         try:
-            state = run_case(case_dir, pack, llm, tracer)
+            state = run_case(case_dir, pack, llm, tracer, **(action_kw or {}))
             actual, failed_rules, over, error = state["verdict"], state.get("failed_rules", []), state.get("overcharge", 0.0), None
             source = state.get("explanation_source")
             rec_kind = state["recommendation"].kind if state.get("recommendation") else None
+            proposed = state.get("hold_proposal") is not None
         except LLMUnavailable:
             raise
         except Exception as exc:  # one broken case must not stop the run
             actual, failed_rules, over, error, source = None, [], 0.0, f"{type(exc).__name__}: {exc}", None
-            rec_kind = None
+            rec_kind, proposed = None, None
         ms = (time.perf_counter() - t0) * 1000
         rows.append({
             "case_id": case_dir.name, "suite": case_dir.parent.name, "label": f"{case_dir.parent.name}/{case_dir.name}",
@@ -78,6 +98,12 @@ def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, ca
             "trace": str(tracer.path.relative_to(REPO_ROOT)) if tracer.path else None,
         })
         r = rows[-1]
+        if action_kw:
+            r["action"] = None if proposed is None else ("payment_hold" if proposed else None)
+            # Scored only where expected.json states expected_action (null = no hold); older suites have no key.
+            keyed = bool(expected and "expected_action" in expected.model_fields_set)
+            r["action_ok"] = (proposed is not None and proposed == (expected.expected_action == "payment_hold")
+                              if keyed else None)
         console.print(f"  {r['label']}: expected {r['expected']:<15} got {r['actual']:<15} "
                       f"{'[green]ok[/green]' if r['verdict_ok'] else '[red]FAIL[/red]'}  {r['latency_ms']:.0f} ms  {r['tokens']} tok")
     summary = summarize(rows)
@@ -117,6 +143,11 @@ def _rec_accuracy(rows: list[dict[str, Any]]) -> float | None:
     return round(sum(r["recommendation_ok"] for r in scored) / len(scored), 3) if scored else None
 
 
+def _scored_accuracy(rows: list[dict[str, Any]], key: str) -> float | None:
+    scored = [r for r in rows if r.get(key) is not None]
+    return round(sum(r[key] for r in scored) / len(scored), 3) if scored else None
+
+
 def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows) or 1
     innocent = [r for r in rows if r["expected"] in {v.value for v in INNOCENT}]
@@ -127,6 +158,8 @@ def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "failed_rules_accuracy": round(sum(r["rules_ok"] for r in rows) / n, 3),
         "overcharge_accuracy": round(sum(r["overcharge_ok"] for r in rows) / n, 3),
         "recommendation_accuracy": _rec_accuracy(rows),
+        **({"action_accuracy": _scored_accuracy(rows, "action_ok"), "action_cases": sum(r.get("action_ok") is not None for r in rows)}
+           if any("action_ok" in r for r in rows) else {}),
         "false_alarm_rate": round(sum(r["actual"] == "MISMATCH" for r in innocent) / (len(innocent) or 1), 3),
         "missed_mismatch_rate": round(sum(r["actual"] != "MISMATCH" for r in mismatches) / (len(mismatches) or 1), 3),
         "errors": sum(1 for r in rows if r["error"]),

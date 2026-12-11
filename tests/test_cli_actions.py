@@ -104,3 +104,35 @@ def test_show_trace_renders_new_kinds():
     assert m, res.output
     res = runner.invoke(app, ["show-trace", m.group(1)])
     assert res.exit_code == 0 and "tool_error" in res.output
+
+
+def test_eval_with_actions_scores_holds_and_never_approves(dirs):
+    from rich.console import Console
+
+    from evals.run_evals import run_evals
+    quiet = Console(file=open(dirs / "eval.txt", "w", encoding="utf-8"))
+    rep = run_evals("freight_ratecard", "mock", console=quiet, write_report=False, suite="harness", with_actions=True)
+    s = rep["summary"]
+    assert s["cases"] == 11 and s["action_accuracy"] == 1.0 and s["action_cases"] == 11 and s["verdict_accuracy"] == 1.0
+    assert s["recommendation_accuracy"] == 1.0 and s["false_alarm_rate"] == 0.0
+    assert sum(r["action"] == "payment_hold" for r in rep["cases"]) == 5
+    assert not (dirs / "holds").exists()  # nothing approved, nothing written
+    plain = run_evals("freight_ratecard", "mock", console=quiet, write_report=False, suite="harness")
+    assert "action_accuracy" not in plain["summary"] and "action_ok" not in plain["cases"][0]
+    quiet.file.close()
+
+
+def test_cli_eval_suite_harness_with_actions(dirs, monkeypatch):
+    import evals.run_evals as ev
+    seen = {}
+
+    def fake(pack, llm, **kw):
+        seen.update(kw)
+        return {"summary": {"cases": 1, "errors": 0}}
+    monkeypatch.setattr(ev, "run_evals", fake)
+    res = runner.invoke(app, ["eval", "--llm", "mock", "--suite", "harness", "--with-actions"])
+    assert res.exit_code == 0, res.output
+    assert seen["suite"] == "harness" and seen["with_actions"] is True
+    seen.clear()
+    runner.invoke(app, ["eval", "--llm", "mock", "--suite", "harness"])
+    assert "with_actions" not in seen  # without the flag the call is exactly as before
