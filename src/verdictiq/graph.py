@@ -42,6 +42,7 @@ class GraphState(TypedDict, total=False):
     recommendation: Recommendation
     tokens: int
     cost_usd: float
+    warnings: list[str]
 
 
 class ReportOut(BaseModel):
@@ -173,7 +174,8 @@ def verdict(state: GraphState) -> dict:
     else:
         v = Verdict.PASS
     flagged = sorted({r.rule_id for r in results if r.status in ("fail", "needs_review")})
-    return {"verdict": v, "failed_rules": flagged,
+    warnings = list(dict.fromkeys(w for i in state.get("investigations", []) for w in i.warnings))
+    return {"verdict": v, "failed_rules": flagged, "warnings": warnings,
             "overcharge": round(sum(over_by_line.values()), 2) if v == Verdict.MISMATCH else 0.0,
             "potential_overcharge": round(sum(potential.values()), 2) if v == Verdict.NEEDS_REVIEW else 0.0,
             "evidence": evidence}
@@ -292,6 +294,7 @@ def make_report(llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
             "overcharge": state.get("overcharge", 0.0),
             "potential_overcharge_pending_review": state.get("potential_overcharge", 0.0),
             "note": state.get("connect_note", ""),
+            "warnings": state.get("warnings", []),
         }
         evidence_text = json.dumps(payload, default=str)
         try:
