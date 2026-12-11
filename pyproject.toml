@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+spike = ["pydantic-ai-slim[openai]>=2.80"]  # spikes/pydanticai_investigate only; not a runtime dependency
 
 [project.scripts]
 verdictiq = "verdictiq.cli:app"

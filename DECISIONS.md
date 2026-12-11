@@ -375,3 +375,15 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 **Decision.** Accept the trade-off. The extra cost buys 0% missed mismatches.
 
 **Consequences.** Next step: trim the tool-menu prompt.
+
+---
+
+## 2026-12-11 — Framework spike: PydanticAI vs LangGraph
+
+**Context.** Week 1 compared the frameworks only on paper. This week we built a real spike: the investigate step only, rebuilt with PydanticAI 2.80. It has typed tools that wrap `agent/tools.py`, an `AgentNote` output with no verdict field, and the same rule that code decides the verdict. We ran it on the real model, 2 runs each, on case_04, case_12 and q08.
+
+**Evidence.** All 3 cases got the correct verdict and overcharge in both versions. On the two unexplained lines, PydanticAI used 2 LLM calls and took 12-14 s. The LangGraph investigate node used 4 calls and took 35-37 s, because the model asked for all three tools at once (parallel tool calls). case_12 was a tie: 1 call each. The spike had nothing to match our SQLite checkpoint and `interrupt` for the payment hold, run-level `RunBudget`, traced retry harness or `Faults`. The PydanticAI approval and durable-exec features are not verified.
+
+**Decision.** Keep LangGraph as the orchestrator. Do not add pydantic-ai as a runtime dependency; it is only the optional `spike` extra.
+
+**Consequences.** Next step: allow several tool calls per model turn inside our `investigate` node, then re-run the 51-case eval. Full results: [spikes/pydanticai_investigate/RESULTS.md](spikes/pydanticai_investigate/RESULTS.md).
