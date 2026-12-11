@@ -223,14 +223,18 @@ MockPolicy = Callable[[str, dict[str, Any]], dict[str, Any]]
 def default_mock_policy(purpose: str, context: dict[str, Any]) -> dict[str, Any]:
     """Deterministic stand-in for the model. Proves the pipeline, not the model's judgement."""
     if purpose == "investigate":
-        tried = [s["action"] for s in context.get("steps", [])]
-        last = context.get("steps", [])[-1] if context.get("steps") else None
-        if last and last.get("outcome") in ("explained", "conflict"):
-            return {"action": "conclude", "reason": "evidence found", "args": {}}
-        for action in ("find_amendment", "find_credit_note"):
-            if action not in tried:
-                return {"action": action, "reason": f"check {action.split('_', 1)[1].replace('_', ' ')}", "args": {}}
-        return {"action": "conclude", "reason": "nothing explains the difference", "args": {}}
+        steps = context.get("steps", [])
+        tried = [s["action"] for s in steps]
+        if steps and steps[-1].get("outcome") in ("explained", "conflict"):
+            return {"tool": "conclude", "args": {"reason": "evidence found"}, "reason": "evidence found"}
+        line_id, invoice_number = context.get("line_id"), context.get("invoice_number")
+        if "find_amendment" not in tried:
+            return {"tool": "find_amendment", "args": {"line_id": line_id}, "reason": "check amendment"}
+        if "find_credit_note" not in tried:
+            return {"tool": "find_credit_note", "args": {"invoice_number": invoice_number, "line_id": line_id},
+                    "reason": "check credit note"}
+        return {"tool": "conclude", "args": {"reason": "nothing explains the difference"},
+                "reason": "nothing explains the difference"}
     if purpose == "report":
         return {"explanation": context.get("template_explanation", "")}
     if purpose == "raw_loop":

@@ -62,7 +62,9 @@ def test_clean_case_does_not_investigate():
 
 def test_loop_detection_stops_repeated_action():
     def stubborn(purpose, ctx):
-        return {"action": "find_amendment", "args": {}} if purpose == "investigate" else {"explanation": ""}
+        if purpose == "investigate":
+            return {"tool": "find_amendment", "args": {"line_id": ctx["line_id"]}}
+        return {"explanation": ""}
     llm = MockLLM(get_settings("mock"), policy=stubborn)
     state, tracer = _run(next(c for c in CASES if c.name == "case_04"), llm=llm)
     assert state["verdict"] == Verdict.MISMATCH
@@ -70,11 +72,26 @@ def test_loop_detection_stops_repeated_action():
     assert max(len(i.steps) for i in state["investigations"]) <= 4
 
 
-def test_llm_concluding_early_cannot_hide_mismatch():
+def _always_conclude(purpose, ctx):
+    if purpose == "investigate":
+        return {"tool": "conclude", "args": {"reason": "done"}}
+    return {"explanation": "All good."}
+
+
+def test_early_conclude_still_runs_unrun_tools():
+    """Concluding at once does not skip the checks: the fallback runs every tool not yet run."""
+    llm = MockLLM(get_settings("mock"), policy=_always_conclude)
+    state, tracer = _run(next(c for c in CASES if c.name == "case_12"), llm=llm)
+    assert state["verdict"] == Verdict.PASS_EXPLAINED
+    assert any(e.kind == "decision" and e.name == "fallback_completion" for e in tracer.events)
+
+
+def test_early_conclude_cannot_hide_mismatch():
     """The LLM can stop investigating, but it cannot turn a failed rule into a pass."""
-    llm = MockLLM(get_settings("mock"), policy=lambda p, c: {"action": "conclude"} if p == "investigate" else {"explanation": "All good."})
-    state, _ = _run(next(c for c in CASES if c.name == "case_12"), llm=llm)
+    llm = MockLLM(get_settings("mock"), policy=_always_conclude)
+    state, _ = _run(next(c for c in CASES if c.name == "case_04"), llm=llm)
     assert state["verdict"] == Verdict.MISMATCH
+    assert state["overcharge"] == pytest.approx(623.04, abs=1)
 
 
 def test_report_falls_back_when_numbers_invented():
