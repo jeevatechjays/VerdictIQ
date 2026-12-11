@@ -3,9 +3,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from pydantic import BaseModel
@@ -32,41 +29,6 @@ def _completion(content):
 GOOD = _completion(json.dumps({"explanation": "ok"}))
 
 
-@pytest.fixture
-def fake_server():
-    """Start a fake OpenAI-compatible server; `script` is a list of (status, body_bytes|dict, headers, delay)."""
-    state: dict = {"script": [], "bodies": []}
-
-    class H(BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def do_POST(self):
-            n = int(self.headers.get("Content-Length", 0))
-            state["bodies"].append(json.loads(self.rfile.read(n) or b"{}"))
-            status, body, headers, delay = state["script"].pop(0) if state["script"] else (200, GOOD, {}, 0)
-            if delay:
-                time.sleep(delay)
-            data = body if isinstance(body, bytes) else json.dumps(body).encode()
-            try:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                for k, v in headers.items():
-                    self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except OSError:
-                pass
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    state["url"] = f"http://127.0.0.1:{srv.server_address[1]}/v1"
-    yield state
-    srv.shutdown()
-    srv.server_close()
-
-
 def _client(url, **overrides):
     s = dataclasses.replace(get_settings("subapi"), base_url=url, api_key="test", **overrides)
     return SubAPILLM(s)
@@ -80,9 +42,9 @@ def _call(llm, tracer=None):
 def test_timeout_is_llm_error_not_unavailable(fake_server):
     fake_server["script"] = [(200, GOOD, {}, 2.0)]
     with pytest.raises(LLMError) as ei:
-        _call(_client(fake_server["url"], timeout_s=0.5))
+        _call(_client(fake_server["url"], timeout_s=0.5, max_retries=1))
     assert not isinstance(ei.value, LLMUnavailable)
-    assert "timed out" in str(ei.value)
+    assert "timeout" in str(ei.value)
 
 
 def test_unreachable_is_llm_unavailable():
@@ -108,8 +70,8 @@ def test_429_then_200_succeeds_and_is_traced(fake_server, monkeypatch):
     tracer = Tracer(write=False)
     out = _call(_client(fake_server["url"]), tracer)
     assert out.explanation == "ok"
-    retries = [e for e in tracer.events if e.kind == "error" and e.name == "rate_limited"]
-    assert len(retries) == 1 and retries[0].meta["retry_after"] == 1.0
+    retries = [e for e in tracer.events if e.kind == "retry" and e.name == "rate_limited"]
+    assert len(retries) == 1 and retries[0].meta["backoff_ms"] == 1000.0
     assert tracer.llm_calls == 1
 
 
