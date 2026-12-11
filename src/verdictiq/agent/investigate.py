@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..harness.budget import BudgetExceeded
 from ..llm import BaseLLM, LLMError
 from ..models import CaseBundle, Contract, InvestigationStep, RuleResult
 from ..harness.injection import scan
@@ -19,7 +20,7 @@ from ..trace import Tracer
 from .prompt import build_investigate_prompt
 from .tools import TOOLS, ToolContext, ToolError, run_tool, tool_menu, validate_call
 
-MAX_STEPS = 4
+MAX_STEPS = 4  # default when no RunBudget is given (RunBudget.max_steps / VERDICTIQ_MAX_STEPS otherwise)
 FALLBACK_ORDER = ("find_amendment", "find_credit_note", "apply_tolerance")
 
 Resolution = Literal["explained", "conflict", "unexplained", "error"]
@@ -61,7 +62,13 @@ class Investigator:
                  budget: Any = None, faults: Any = None):
         self.bundle, self.contract, self.tol = bundle, contract, tolerance_pct
         self.llm, self.tracer = llm, tracer
-        self.budget, self.faults = budget, faults  # used from Tasks 5 and 6
+        # Default to the run's objects on the LLM (run_case sets them), so the graph need not thread them through.
+        self.budget = budget if budget is not None else getattr(llm, "budget", None)
+        self.faults = faults if faults is not None else getattr(llm, "faults", None)
+
+    def _run(self, tool: str, args: Any, ctx: ToolContext) -> InvestigationStep | ToolError:
+        fault = self.faults.tool_fault(tool) if self.faults is not None else None
+        return run_tool(TOOLS[tool], args, ctx, fault=fault)
 
     def investigate(self, result: RuleResult) -> Investigation:
         inv = self.bundle.invoice
@@ -76,7 +83,21 @@ class Investigator:
         warnings: list[str] = []
         resolution: Resolution = "unexplained"
         llm_down: str | None = None
-        for n in range(1, MAX_STEPS + 1):
+        budget = self.budget
+        max_steps = budget.max_steps if budget is not None else MAX_STEPS
+        if budget is not None and budget.stopped is not None:
+            llm_down = f"run budget stopped ({budget.stopped})"  # later investigations: fallback only
+            max_steps = 0
+        for n in range(1, max_steps + 1):
+            if budget is not None:
+                try:
+                    budget.check_step()
+                except BudgetExceeded as exc:
+                    if exc.first:
+                        self.tracer.emit("budget_stop", "investigate", exc.cap, error=str(exc), cap=exc.cap,
+                                         value=exc.value, limit=exc.limit)
+                    llm_down = str(exc)
+                    break
             context = {"steps": [s.model_dump() for s in steps], "line_id": result.line_id,
                        "invoice_number": inv.invoice_number}
             try:
@@ -87,6 +108,8 @@ class Investigator:
             except LLMError as exc:
                 llm_down = str(exc)  # timeout, bad JSON, budget: the tools are deterministic, finish without it
                 break
+            if budget is not None:
+                budget.record_step()
             tool, args = decision.tool, decision.args
             if tool == "conclude" and not isinstance(validate_call(tool, args, ctx), ToolError):
                 steps.append(InvestigationStep(step=n, rule_id=result.rule_id, line_id=result.line_id,
@@ -105,14 +128,14 @@ class Investigator:
                 break
             seen.add(sig)
             checked = validate_call(tool, args, ctx)
-            out = checked if isinstance(checked, ToolError) else run_tool(TOOLS[tool], checked, ctx)
+            out = checked if isinstance(checked, ToolError) else self._run(tool, checked, ctx)
             if isinstance(out, ToolError):
                 self._record_error(out, tool, args, decision.reason, n, result, steps)
                 errors[tool] = errors.get(tool, 0) + 1
                 if errors[tool] >= 2:
                     disabled.add(tool)
                 continue
-            errors[tool] = 0
+            errors[tool] = 0  # only here: validate_call AND run_tool both succeeded
             succeeded.add(tool)
             out.step, out.reason, out.args = n, decision.reason, args
             steps.append(out)
@@ -171,7 +194,7 @@ class Investigator:
             spec = TOOLS[tool]
             # A rule with no line cannot satisfy `line_id: str`; build the args unvalidated, as in Week 1.
             checked = spec.args_model.model_construct(**good) if result.line_id is None else validate_call(tool, good, ctx)
-            out = checked if isinstance(checked, ToolError) else run_tool(spec, checked, ctx)
+            out = checked if isinstance(checked, ToolError) else self._run(tool, checked, ctx)
             if isinstance(out, ToolError):
                 self._record_error(out, tool, good, why, n, result, steps)
                 return "error"  # a deterministic tool failed: a person must review, never a PASS

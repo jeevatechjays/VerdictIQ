@@ -6,8 +6,9 @@ SubAPI rules we follow (see DECISIONS.md):
 - timeout=VERDICTIQ_LLM_TIMEOUT_S (150), max_retries=0 in the SDK; we retry (VERDICTIQ_LLM_MAX_RETRIES total
   attempts, default 3, backoff 1/2/4 s capped at 8 s) only on read timeout, HTTP 5xx, a connection dropped
   mid-request and 429 (honouring Retry-After). Each retry is traced as a `retry` event.
-- Per-run call budget (VERDICTIQ_MAX_LLM_CALLS, default 12): call `reset_budget()` at run start;
-  exceeding it raises LLMBudgetExceeded before any request is sent.
+- Per-run caps: `run_case` passes a RunBudget (harness/budget.py) to `reset_budget(budget)`; every call is
+  checked against it (calls, cost, wall time) before any request is sent, and a hit raises BudgetExceeded
+  (an LLMBudgetExceeded). Without a budget, the old VERDICTIQ_MAX_LLM_CALLS counter applies.
 """
 from __future__ import annotations
 
@@ -15,14 +16,18 @@ import json
 import random
 import re
 import time
-from typing import Any, Callable, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar
 
 import httpx
 import openai
 from pydantic import BaseModel, ValidationError
 
 from .config import Settings
+from .harness.faults import Faults
 from .trace import Tracer
+
+if TYPE_CHECKING:
+    from .harness.budget import RunBudget
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -87,10 +92,30 @@ class BaseLLM:
         self.calls_made: int = 0
         # Events raised inside _chat (e.g. 429 retries); complete_json flushes them to the tracer.
         self._pending_events: list[dict[str, Any]] = []
+        self.faults: Faults = Faults()  # injected LLM faults (VERDICTIQ_FAULTS / --fault); empty by default
+        self.budget: RunBudget | None = None
 
-    def reset_budget(self) -> None:
-        """Start a new run: zero the per-run call counter."""
+    def reset_budget(self, budget: RunBudget | None = None) -> None:
+        """Start a new run: zero the per-run call counter and use `budget` (if given) for every cap."""
         self.calls_made = 0
+        self.budget = budget
+
+    def _check_budget(self, tracer: Tracer, node: str, purpose: str) -> None:
+        if self.budget is None:
+            try:
+                self._spend_call()
+            except LLMBudgetExceeded as exc:
+                tracer.emit("error", node, "budget_exceeded", error=str(exc), purpose=purpose,
+                            calls_made=self.calls_made, max_calls=self.max_calls)
+                raise
+            return
+        try:
+            self.budget.check_llm()
+        except LLMBudgetExceeded as exc:
+            if getattr(exc, "first", False):
+                tracer.emit("budget_stop", node, exc.cap, error=str(exc), cap=exc.cap, value=exc.value,
+                            limit=exc.limit, purpose=purpose)
+            raise
 
     def _spend_call(self) -> None:
         if self.calls_made >= self.max_calls:
@@ -112,6 +137,11 @@ class BaseLLM:
         max_attempts = max(1, self.settings.max_retries)
         for attempt in range(1, max_attempts + 1):
             try:
+                fault = self.faults.next_llm_fault()
+                if fault == "timeout":
+                    raise LLMTransient("injected fault: timeout", "timeout")
+                if fault == "http500":
+                    raise LLMTransient("injected fault: HTTP 500", "http_5xx")
                 return self._chat(messages, model=model, json_mode=json_mode, context=context)
             except LLMTransient as exc:
                 if attempt >= max_attempts:
@@ -136,12 +166,7 @@ class BaseLLM:
         model = model or self.settings.model
         last_err = ""
         for attempt in (1, 2):
-            try:
-                self._spend_call()
-            except LLMBudgetExceeded as exc:
-                tracer.emit("error", node, "budget_exceeded", error=str(exc), purpose=purpose,
-                            calls_made=self.calls_made, max_calls=self.max_calls)
-                raise
+            self._check_budget(tracer, node, purpose)
             t0 = time.perf_counter()
             try:
                 text, tin, tout = self._chat_with_retry(messages, model=model, json_mode=True, context=context or {})
@@ -150,12 +175,16 @@ class BaseLLM:
                 tracer.emit("error", node, purpose, error="endpoint unreachable")
                 raise
             except LLMError as exc:
+                if self.budget is not None:
+                    self.budget.record_llm(0.0)  # the call was made (and failed): it still counts
                 self._flush_events(tracer, node)
                 tracer.emit("llm_call", node, purpose, input=user, prompt_chars=len(user), error=str(exc),
                             latency_ms=(time.perf_counter() - t0) * 1000, model=model, llm=self.name)
                 raise
             self._flush_events(tracer, node)
             ms = (time.perf_counter() - t0) * 1000
+            if self.budget is not None:
+                self.budget.record_llm(self.cost(tin, tout))  # every response, valid JSON or not
             try:
                 parsed = schema.model_validate(extract_json(text))
                 tracer.emit("llm_call", node, purpose, input=user, prompt_chars=len(user), output=text, tokens_in=tin, tokens_out=tout,
@@ -293,13 +322,15 @@ class MockLLM(BaseLLM):
     name = "mock"
     is_mock = True  # lets the graph label mock outputs "(mock)"
 
-    def __init__(self, settings: Settings, policy: MockPolicy = default_mock_policy):
+    def __init__(self, settings: Settings, policy: MockPolicy = default_mock_policy,
+                 tokens: tuple[int, int] = (0, 0)):
         super().__init__(settings)
         self.policy = policy
+        self.tokens = tokens  # (in, out) reported per call, so cost caps can be tested offline
 
     def _chat(self, messages, *, model, json_mode, context):
         purpose = context.get("purpose", "")
-        return json.dumps(self.policy(purpose, context)), 0, 0
+        return json.dumps(self.policy(purpose, context)), *self.tokens
 
     def complete_json(self, **kw):  # type: ignore[override]
         kw["context"] = {**(kw.get("context") or {}), "purpose": kw["purpose"]}
