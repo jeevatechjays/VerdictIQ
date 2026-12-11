@@ -163,6 +163,8 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
     body = Table.grid(padding=(0, 2))
     body.add_row("[bold]Verdict[/bold]", f"[bold {VERDICT_STYLE[v]}]{v.value}[/bold {VERDICT_STYLE[v]}]")
     body.add_row("Failed rules", ", ".join(state.get("failed_rules", [])) or "none")
+    if state.get("recommendation"):
+        body.add_row("Recommendation", escape(state["recommendation"].text))
     if state.get("overcharge"):
         body.add_row("Overcharge", f"{state['overcharge']:.2f} {state['bundle'].invoice.currency}")
     ev = state.get("evidence", [])

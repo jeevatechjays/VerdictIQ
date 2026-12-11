@@ -15,6 +15,7 @@ from .adapters.facts_json import documents, facts, load_case
 from .agent.investigate import Investigation, Investigator
 from .llm import BaseLLM, LLMError
 from .models import CaseBundle, Contract, Evidence, RuleResult, Verdict
+from .recommend import Recommendation, recommend
 from .rules.engine import Pack, failed, run_rules
 from .rules.normalize import company
 from .trace import Tracer
@@ -38,6 +39,7 @@ class GraphState(TypedDict, total=False):
     evidence: list[Evidence]
     explanation: str
     explanation_source: str  # "llm" | "template"
+    recommendation: Recommendation
     tokens: int
     cost_usd: float
 
@@ -272,6 +274,11 @@ Reply with ONLY a JSON object: {"explanation": "<text>"}"""
 
 def make_report(llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
     def report(state: GraphState) -> dict:
+        update = _explain(state)
+        update["recommendation"] = recommend(state)
+        return update
+
+    def _explain(state: GraphState) -> dict:
         fallback = template_explanation(state)
         inv = state["bundle"].invoice
         payload = {
