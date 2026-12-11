@@ -45,7 +45,9 @@ def _review_reason(state: GraphState) -> str:
         if r.status == "needs_review":
             return r.calculation or r.description
     for inv in state.get("investigations", []):
-        if inv.resolution in ("conflict", "error"):
+        if inv.resolution == "error":  # fixed code text: never echo raw tool or LLM error strings
+            return "a check could not be completed (see trace)"
+        if inv.resolution == "conflict":
             return inv.summary
     return "the checks were inconclusive"
 

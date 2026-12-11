@@ -4,7 +4,7 @@
 
 VerdictIQ is an AI decision layer. It sits on top of any document extractor. It takes the extracted facts from agreements (contracts, amendments) and claims (invoices, credit notes) and returns one explained verdict per claim.
 
-This is the Week 1 project of the *Rise Up 2027 — Engineering track* bootcamp (Week 1 Frameworks, Week 2 Harness, Week 3 Evals). Status as of 2026-12-11: Week 2 (harness).
+This is the project for the *Rise Up 2027 — Engineering track* bootcamp (Week 1 Frameworks, Week 2 Harness, Week 3 Evals). Status as of 2026-12-11: Week 2 (harness).
 
 ---
 
@@ -170,6 +170,8 @@ VerdictIQ is a LangGraph `StateGraph` with fixed stages and one bounded agentic 
 | R6 | Contract number is present |
 | R7 | Vendor matches the contract |
 | R8 | Billed rate <= rate in force on the invoice date (latest applicable amendment), 1% tolerance |
+| R9 | Invoice currency matches the contract currency (a mismatch gives NEEDS_REVIEW) |
+| R10 | Invoice has at least one valid line with finite, non-negative rates and unique line ids (a negative quantity on a credit line is fine) |
 
 Precedence rules live in `packs/freight_ratecard/precedence.yaml`.
 
@@ -311,31 +313,38 @@ Week 2 wraps the Week 1 agent in a harness: declared tools, error handling, budg
 
 ```mermaid
 flowchart TD
-    A[load_facts] --> B[connect] --> C[check_rules] --> D[investigate] --> E[verdict] --> F[report]
-    F -->|MISMATCH, overcharge > 0, actions on| G[propose_hold]
-    F -->|otherwise| Z([END])
-    G --> H{{await_approval ⏸ interrupt}}
-    H -->|approve| I[record_decision: held]
-    H -->|reject| J[record_decision: rejected]
+    A["load_facts"] --> B["connect"]
+    B -->|"contract found"| C["check_rules"]
+    B -->|"no contract"| E["verdict"]
+    C -->|"investigable rule failed"| D["investigate"]
+    C -->|"no investigable failure"| E
+    D --> E --> F["report"]
+    F -->|"MISMATCH, overcharge > 0, actions on"| G["propose_hold"]
+    F -->|"otherwise"| Z(["END"])
+    G --> H{{"await_approval ⏸ interrupt"}}
+    H -->|"approve"| I["record_decision: held"]
+    H -->|"reject"| J["record_decision: rejected"]
     I --> Z
     J --> Z
 
-    D -.-> T[Tool registry: declared Pydantic args, args must target the current line]
-    T -.-> S[Injection scan: untrusted_text fence + detector]
-    D -.-> R[Retry wrapper: timeout, 5xx, dropped, 429; backoff 1/2/4s]
-    R -.-> L[(LLM via SubAPI)]
-    BG[RunBudget: steps, LLM calls, cost, wall time] -.checked before every call and step.-> D
+    D -.-> T["Tool registry: declared Pydantic args; args must target the current line"]
+    T -.-> S["Injection scan: untrusted_text fence + detector"]
+    D -.-> P["Context policy: last 3 steps in full, older ones summarised, prompt <= 6000 chars"]
+    D -.-> R["Retry wrapper: timeout, 5xx, dropped, 429; backoff 1/2/4 s"]
+    R -.-> L[("LLM via SubAPI")]
+    BG["RunBudget: steps, LLM calls, cost, wall time"] -.->|"checked before every call and step"| D
     BG -.-> F
-    K[(SQLite checkpointer: runs/checkpoints.sqlite)] -.saves state.-> H
-    I --> REG[(Hold register: holds/register.jsonl)]
+    K[("SQLite checkpointer: runs/checkpoints.sqlite")] -.->|"saves state"| H
+    I --> REG[("Hold register: holds/register.jsonl")]
     J --> REG
 ```
 
 Where each guard sits:
 
 - **Tool registry** (`agent/tools.py`): every tool has a Pydantic `Args` schema. Bad args go back to the model as an error it can act on. A `line_id` for another line is refused.
-- **Retry wrapper** (`llm.py`): wraps every LLM call. It never retries connection refused or other 4xx.
+- **Retry wrapper** (`llm.py`): wraps every LLM call. Up to 3 attempts on timeout, 5xx, a dropped connection and 429 (`Retry-After` clamped to 0..60 s). Backoff 1/2/4 s, capped at 8 s, ±20% jitter. Retries respect the wall-time cap. It never retries a refused connection or other 4xx. See DECISIONS.md, "LLM retry and timeout policy (Week 2)".
 - **RunBudget** (`harness/budget.py`): one object per run. It is checked before each LLM call and tool step. When a cap is hit, a `budget_stop` event is traced, the code fallback finishes open investigations, and the template explanation is used. The hold is still proposed, because code builds it.
+- **Context policy** (`agent/prompt.py`): the investigate prompt keeps the last 3 steps in full and summarises older ones in one line each. Observations are capped at 300 chars, document text is fenced as `untrusted_text`, and the prompt is capped at 6000 chars. Each `llm_call` event traces `prompt_chars`. See DECISIONS.md, "Context policy for the investigate prompt".
 - **Injection scan** (`harness/injection.py`): credit-note reasons and amendment notes go into prompts only as `{"untrusted_text": ...}`. A detector flags instruction-like text and traces `injection_suspected`. It never changes the verdict.
 - **Checkpointer**: the graph is compiled with a SQLite saver. `thread_id` is the `run_id`.
 - **Hold register**: append-only. Written only after a human approves or rejects.
@@ -396,7 +405,14 @@ verdictiq run --case case_04 --llm mock --fault "apply_tolerance=malformed"
 verdictiq run --case case_04 --llm mock --fault "llm=timeout:1,http500:1"
 ```
 
-Each ends in a traced outcome. Check with `verdictiq show-trace`.
+Each ends in a traced outcome. Check with `verdictiq show-trace`. Expected outcomes, checked with mock runs on 2026-12-11:
+
+| Fault | Expected outcome |
+|---|---|
+| `raise`, `empty` or `malformed` on a tool the case needs (e.g. `find_amendment` on case_12, `find_credit_note` on case_14) | `NEEDS_REVIEW`, never a wrong PASS. The tool error goes back to the model with a hint. The recommendation is fixed text: "Send to a reviewer: a check could not be completed (see trace)." |
+| `llm=timeout:1` or `llm=http500:1` | Retried (a `retry` event in the trace), same verdict as without the fault (case_12 `PASS_EXPLAINED`, case_04 `MISMATCH`). |
+
+Sample fault trace: `runs/sample/case_12_fault_mock.jsonl` (case_12, `find_amendment=raise`, mock).
 
 ### Harness results
 
@@ -407,6 +423,11 @@ Each ends in a traced outcome. Check with `verdictiq show-trace`.
 | Verdict accuracy | 51/51 (100%) verdicts; failed-rules, overcharge and recommendation accuracy 100%; false alarms 0%; missed mismatches 0% |
 | Avg / p95 cost per case | $0.0221 / $0.0444 |
 | Avg / p95 latency per case | 22.1 s / 44.4 s |
+| Explanation guard fallbacks | 5/51 (case_01, case_05, q05, q22, h11) — template explanation used, verdicts still correct |
+
+The real run measured verdicts and recommendations. It did not run with `--with-actions`, so hold proposals were not scored there.
+
+Mock (code-path) evidence, not a measure of the model: `verdictiq eval --llm mock --with-actions` on 51 cases gives verdict accuracy 100%, recommendation accuracy 100% and action accuracy 100% (11/11 harness cases that state `expected_action`). Report: `evals/reports/sample_mock_with_actions_2026-12-11.md`.
 
 Details, failure categories and metric definitions are in [EVALS.md](EVALS.md).
 
@@ -435,11 +456,11 @@ Week 1 results below: two suites, 40 cases. (Week 2 adds the harness suite, 11 c
 
 Where the time goes: ~6-8 s per SubAPI call (CLI start-up + ~0.8k token overhead). Clean invoices: 1 call (explanation). Explained by amendment/conflict: 2 calls (the code stops as soon as the evidence decides). Unexplained overcharge: 5 calls.
 
-Caveat: still synthetic, fictional data and one pack. Week 3 grows this to 50+ cases with a held-out split and a weakened-agent check.
+Caveat: still synthetic, fictional data and one pack. Week 2 grew the set to 51 cases (see Harness results). Week 3 adds a held-out split and a weakened-agent check.
 
 Reports: `evals/reports/sample_subapi_40cases_2026-12-04.md`, `evals/reports/sample_mock_40cases_2026-12-04.md` (first 15-case run: `sample_subapi_2026-12-04.md`). Sample trace: `runs/sample/case_04_subapi.jsonl`.
 
-Run one suite: `verdictiq eval --suite golden` or `--suite qa`.
+Run one suite: `verdictiq eval --suite golden`, `--suite qa` or `--suite harness`.
 
 ---
 
@@ -447,35 +468,54 @@ Run one suite: `verdictiq eval --suite golden` or `--suite qa`.
 
 ```
 src/verdictiq/
-  cli.py              Typer CLI (generate, run, eval, show-trace, raw-loop)
+  cli.py              Typer CLI (generate, run, eval, show-trace, raw-loop, pending, approve, reject, holds)
+  config.py           Settings from env / .env
   models.py           Pydantic models: facts, Source, rule results, verdicts
   adapters/
     facts_json.py     Extracted-facts JSON -> models (the extractor plug point)
-  config.py           Settings from env / .env
-  llm.py              SubAPI client (JSON mode, 429 retry, usage capture) + deterministic mock
+  llm.py              SubAPI client (JSON mode, retry/timeout policy, usage capture) + deterministic mock
   trace.py            TraceEvent, JSONL writer, Rich live printer
-  graph.py            LangGraph StateGraph: load_facts, connect, check_rules, investigate, verdict, report
-  agent/investigate.py  Bounded explain-first loop (max 4 steps, loop detection) + actions
+  graph.py            LangGraph StateGraph: load_facts .. report, then propose_hold / await_approval / record_decision
+  recommend.py        Code-only recommendation per verdict (no LLM)
+  agent/
+    investigate.py    Bounded explain-first loop (step cap, loop detection, code fallback)
+    tools.py          Tool registry: declared Pydantic args, structured tool errors with hints
+    prompt.py         Context policy: last 3 steps in full, older summarised, 6000-char cap, untrusted_text fence
+  actions/
+    hold.py           Payment-hold proposal + append-only hold register
+  harness/
+    budget.py         RunBudget: steps, LLM calls, cost, wall time
+    faults.py         Fault injection (--fault / VERDICTIQ_FAULTS)
+    injection.py      Prompt-injection detector (warns only)
   raw_loop.py         Hand-written loop with no framework, for comparison
-  rules/              normalize.py, templates.py (rule templates), engine.py (pack loader + runner)
-data/generator.py     Seeded synthetic case generator
-evals/run_evals.py    Eval runner: table, metrics, evals/reports/<timestamp>.json + .md
+  rules/              normalize.py, templates.py, engine.py (pack loader + runner), precedence.py
 packs/
   freight_ratecard/   rules.yaml, rules.md (source), precedence.yaml
-data/cases/freight/   case_01 .. case_15 (synthetic, seeded)
-evals/reports/        Eval reports
-runs/                 JSONL traces (runs/sample/ is kept in git)
+data/generator.py     Seeded synthetic case generator
+data/cases/
+  freight/            case_01 .. case_15 (golden, synthetic, seeded)
+  freight_qa/         q01 .. q25 (written by an independent QA pass)
+  freight_harness/    h01 .. h11 (harness: injection, holds, tool edge cases)
+evals/
+  run_evals.py        Eval runner: table, metrics, evals/reports/<timestamp>.json + .md
+  categorize.py       Failure categories from a run's trace
+  reports/            Eval reports (sample_* kept in git)
+runs/sample/          Sample JSONL traces (other runs/ files are gitignored)
+holds/sample/         Sample hold register (other holds/ files are gitignored)
+examples/extractors/  Mapping raw extractor output to VerdictIQ facts
+spikes/pydanticai_investigate/   PydanticAI vs LangGraph spike (not used at runtime)
 tests/                pytest suite
-docs/superpowers/specs/2026-12-04-verdictiq-design.md   Design doc
+tests/fixtures/real_model_failures/   Explanations the guard rejected in the real 51-case run
+docs/superpowers/     Design specs (Week 1, Week 2) and the Week 2 plan
 DECISIONS.md          Decision log
-EVALS.md              Eval approach and metrics
+EVALS.md              Eval approach, metrics and results
 ```
 
 ---
 
 ## Known limitations
 
-- **Synthetic data only.** 15 seeded cases. They show the logic works. They do not show how it performs on real documents.
+- **Synthetic data only.** 51 synthetic cases (15 seeded, 25 QA, 11 harness). They show the logic works. They do not show how it performs on real documents.
 - **Extraction is out of scope.** VerdictIQ trusts the facts it is given. Bad extraction gives bad verdicts.
 - **One pack.** Only the freight rate card pack exists. The `lookup` template is a stub.
 - **SubAPI constraints.** Chat Completions only. No native tool calling, no sampling parameters (temperature etc. are rejected). We use JSON mode and validate with Pydantic. Each call carries about 0.8k tokens of overhead.
@@ -490,17 +530,18 @@ EVALS.md              Eval approach and metrics
 
 **Week 2 — Harness (done)**
 
-- Human approval interrupt before any dispute email.
-- Dispute draft generation.
-- Step and cost caps per run.
-- Retry and timeout hardening.
-- Loop detection tests.
-- Prompt-injection case: instructions hidden in invoice notes.
-- Context trimming.
+- Human approval interrupt before the only action, a payment hold. The hold replaced the planned dispute email by design (DECISIONS.md, "The payment hold replaces the dispute email"). No email or dispute draft is sent or written.
+- Step, LLM-call, cost and wall-time caps per run (RunBudget).
+- Retry and timeout hardening, with fault injection to test it.
+- Declared tool schemas and structured tool errors; loop detection tests.
+- Prompt-injection cases h01–h03: the instructions arrive through tool results (amendment note, credit-note reason), fenced as untrusted text.
+- Context policy: last 3 steps in full, older summarised, prompt capped at 6000 chars.
+- SQLite checkpointer, so approval can happen in a later session.
+- 51 cases (harness suite h01–h11), failure categories in the eval report.
 
 **Week 3 — Evals**
 
-- 50+ cases with a dev / held-out split.
+- A dev / held-out split (the set is already 51 cases).
 - LLM-as-judge for explanation quality, checked against hand labels.
 - Trajectory checks (did the agent look in the right places, in a sensible order).
 - Weakened-agent check: disable `investigate`. False alarms must rise. If they do not, the eval is not measuring the agent.
