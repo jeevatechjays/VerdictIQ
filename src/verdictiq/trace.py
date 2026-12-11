@@ -177,7 +177,10 @@ def load_trace(path: Path) -> list[TraceEvent]:
 def trace_table(events: list[TraceEvent]) -> Table:
     table = Table(title=f"Trace {events[0].run_id if events else ''}", show_lines=False)
     for col in ("#", "kind", "node", "name", "tokens", "ms", "cost $", "output / error"):
-        table.add_column(col, overflow="fold")
+        if col == "kind":  # keep event kinds whole (run_resumed, budget_stop) on narrow terminals
+            table.add_column(col, no_wrap=True, min_width=11)
+        else:
+            table.add_column(col, overflow="fold")
     for e in events:
         out = _detail(e)
         table.add_row(str(e.seq), e.kind, e.node, e.name, f"{e.tokens_in}+{e.tokens_out}" if (e.tokens_in or e.tokens_out) else "",

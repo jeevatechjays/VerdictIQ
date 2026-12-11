@@ -128,10 +128,12 @@ def test_cli_bad_case_data_exit_4(tmp_path):
 
 
 def test_cli_run_mock_ok_and_show_trace_from_repo_relative_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("VERDICTIQ_RUNS_DIR", str(tmp_path / "runs"))  # keep test runs (and paused holds) out of runs/
+    monkeypatch.setenv("VERDICTIQ_HOLDS_DIR", str(tmp_path / "holds"))
     res = runner.invoke(app, ["run", "--case", "case_04", "--llm", "mock"])
     assert res.exit_code == 0, res.output
-    line = next(ln for ln in res.output.splitlines() if "runs/" in ln)
-    rel = line[line.index("runs/"):].split()[0].rstrip("│").strip()
+    line = next(ln for ln in res.output.splitlines() if ln.startswith("Trace file:"))  # printed unwrapped
+    rel = line[line.rindex("runs/"):].split()[0].strip()
     monkeypatch.chdir(tmp_path)  # a different cwd must still resolve runs/<file>
     res2 = runner.invoke(app, ["show-trace", rel])
     assert res2.exit_code == 0, res2.output
