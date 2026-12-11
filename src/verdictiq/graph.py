@@ -4,13 +4,21 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 import time
+from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, TypedDict
+from typing import Any, Callable, Literal, TypedDict
 
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
+from .actions.hold import ActionRefused, HoldProposal, HoldRecord, Register, build_proposal
 from .adapters.facts_json import documents, facts, load_case
 from .agent.investigate import Investigation, Investigator
 from .llm import BaseLLM, LLMError
@@ -40,6 +48,9 @@ class GraphState(TypedDict, total=False):
     explanation: str
     explanation_source: str  # "llm" | "template"
     recommendation: Recommendation
+    hold_proposal: HoldProposal | None
+    action_status: Literal["none", "awaiting_approval", "held", "rejected"]
+    approval: dict  # the resume value: {"decision": "approve"|"reject", "by": str, "reason": str}
     tokens: int
     cost_usd: float
 
@@ -311,8 +322,41 @@ def make_report(llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
     return report
 
 
+# --- payment-hold action (human approval) ---------------------------------------------------
+def needs_hold(state: GraphState) -> bool:
+    return state.get("verdict") == Verdict.MISMATCH and (state.get("overcharge") or 0.0) > 0
+
+
+def make_propose_hold(tracer: Tracer) -> Callable[[GraphState], dict]:
+    def propose_hold(state: GraphState) -> dict:
+        return {"hold_proposal": build_proposal(state, tracer.run_id), "action_status": "awaiting_approval"}
+    return propose_hold
+
+
+def await_approval(state: GraphState) -> dict:
+    """Pause the graph. Only resume_case (a person) supplies the decision; nothing here approves."""
+    value = interrupt(state["hold_proposal"].model_dump(mode="json"))
+    decision = value.get("decision") if isinstance(value, dict) else None
+    if decision not in ("approve", "reject"):
+        raise ActionRefused(f"invalid approval decision {decision!r}")
+    return {"approval": {"decision": decision, "by": str(value.get("by") or "local-user"),
+                         "reason": str(value.get("reason") or "")}}
+
+
+def make_record_decision(tracer: Tracer, register: Register) -> Callable[[GraphState], dict]:
+    def record_decision(state: GraphState) -> dict:
+        a = state["approval"]
+        decision = "held" if a["decision"] == "approve" else "rejected"
+        register.append(HoldRecord(proposal=state["hold_proposal"], decision=decision, by=a["by"], reason=a["reason"],
+                                   decided_at=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        tracer.emit("action", "record_decision", "written", path=str(register.path), decision=decision)
+        return {"action_status": decision}
+    return record_decision
+
+
 # --- graph ---------------------------------------------------------------------------
-def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer):
+def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer, *, actions: bool = False, checkpointer=None,
+                register: Register | None = None):
     g = StateGraph(GraphState)
     g.add_node("load_facts", _node(tracer, "load_facts", load_facts))
     g.add_node("connect", _node(tracer, "connect", connect))
@@ -330,27 +374,150 @@ def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer):
                             ["investigate", "verdict"])
     g.add_edge("investigate", "verdict")
     g.add_edge("verdict", "report")
-    g.add_edge("report", END)
-    return g.compile()
+    if not actions:
+        g.add_edge("report", END)
+        return g.compile(checkpointer=checkpointer)
+    g.add_node("propose_hold", _node(tracer, "propose_hold", make_propose_hold(tracer)))
+    g.add_node("await_approval", _node(tracer, "await_approval", await_approval))
+    g.add_node("record_decision", _node(tracer, "record_decision",
+                                        make_record_decision(tracer, register or Register())))
+    g.add_conditional_edges("report", lambda s: "propose_hold" if needs_hold(s) else END, ["propose_hold", END])
+    g.add_edge("propose_hold", "await_approval")
+    g.add_edge("await_approval", "record_decision")
+    g.add_edge("record_decision", END)
+    return g.compile(checkpointer=checkpointer or InMemorySaver(serde=checkpoint_serde()))
 
 
-def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer) -> GraphState:
+def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, *, actions: bool = False, checkpointer=None,
+             register: Register | None = None) -> GraphState:
     tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name})
     if hasattr(llm, "reset_budget"):
         llm.reset_budget()  # per-invoice cap on LLM calls (VERDICTIQ_MAX_LLM_CALLS)
-    graph = build_graph(pack, llm, tracer)
+    graph = build_graph(pack, llm, tracer, actions=actions, checkpointer=checkpointer, register=register)
+    config = {"configurable": {"thread_id": tracer.run_id}}
     try:
-        final: GraphState = graph.invoke({"case_id": case_dir.name, "pack_id": pack.pack_id, "case_dir": str(case_dir)})
+        final: GraphState = graph.invoke({"case_id": case_dir.name, "pack_id": pack.pack_id, "case_dir": str(case_dir),
+                                          "action_status": "none"}, config=config)
     except Exception as exc:
         tracer.emit("error", "graph", type(exc).__name__, error=str(exc)[:300])
         raise
     final["tokens"], final["cost_usd"] = tracer.tokens, tracer.cost_usd
-    tracer.emit("run_end", "graph", final["verdict"].value,
-                output={"verdict": final["verdict"].value, "failed_rules": final.get("failed_rules", []),
-                        "overcharge": final.get("overcharge", 0.0)},
-                latency_ms=tracer.elapsed_ms, total_tokens=tracer.tokens, total_cost_usd=tracer.cost_usd,
-                llm_calls=tracer.llm_calls)
+    if final.pop("__interrupt__", None):
+        final["action_status"] = "awaiting_approval"
+        tracer.emit("run_paused", "graph", final["verdict"].value, output=_end_output(final),
+                    active_ms=tracer.elapsed_ms, **_end_meta(tracer, final))
+        return final
+    final.setdefault("action_status", "none")
+    _emit_run_end(tracer, final)
     return final
+
+
+def _end_output(final: GraphState) -> dict:
+    return {"verdict": final["verdict"].value, "failed_rules": final.get("failed_rules", []),
+            "overcharge": final.get("overcharge", 0.0)}
+
+
+def _end_meta(tracer: Tracer, final: GraphState) -> dict:
+    """Totals counted from the trace events (both sessions for a resumed run)."""
+    rec = final.get("recommendation")
+    return {"total_tokens": tracer.tokens, "total_cost_usd": tracer.cost_usd, "llm_calls": tracer.llm_calls,
+            "tool_steps": tracer.count("tool_call"), "tool_errors": tracer.count("tool_error"),
+            "retries": tracer.count("retry"), "action_status": final.get("action_status", "none"),
+            "recommendation": rec.kind if rec is not None else None}
+
+
+def _emit_run_end(tracer: Tracer, final: GraphState, **extra: Any) -> None:
+    tracer.emit("run_end", "graph", final["verdict"].value, output=_end_output(final),
+                latency_ms=tracer.elapsed_ms, **_end_meta(tracer, final), **extra)
+
+
+# --- checkpoints, resume and pending list ------------------------------------------------
+def _state_types() -> list[type]:
+    """Every verdictiq Pydantic model / enum that can sit in a checkpoint (explicit msgpack allowlist)."""
+    from . import models, recommend as rec_mod
+    from .actions import hold
+    from .agent import investigate
+    out: list[type] = []
+    for mod in (models, rec_mod, hold, investigate):
+        for obj in vars(mod).values():
+            if (isinstance(obj, type) and issubclass(obj, (BaseModel, Enum)) and obj.__module__ == mod.__name__
+                    and obj not in out):
+                out.append(obj)
+    return out
+
+
+def checkpoint_serde() -> JsonPlusSerializer:
+    return JsonPlusSerializer(allowed_msgpack_modules=[(t.__module__, t.__name__) for t in _state_types()])
+
+
+def open_checkpointer(path: Path | None = None) -> SqliteSaver:
+    from .config import runs_dir
+    path = Path(path) if path is not None else runs_dir() / "checkpoints.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return SqliteSaver(sqlite3.connect(str(path), check_same_thread=False), serde=checkpoint_serde())
+
+
+def _pending_tuple(checkpointer, run_id: str):
+    """(latest checkpoint tuple, has a pending interrupt) for a thread, or (None, False) if unknown."""
+    tup = checkpointer.get_tuple({"configurable": {"thread_id": run_id}})
+    if tup is None:
+        return None, False
+    return tup, any(w[1] == "__interrupt__" for w in (tup.pending_writes or []))
+
+
+def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str = "local-user", reason: str = "",
+                llm: BaseLLM, tracer: Tracer, checkpointer, register: Register) -> GraphState:
+    """Resume a paused run with a person's decision. Refusals are checked before anything is written."""
+    from .rules.engine import load_pack_by_id
+    tup, pending = _pending_tuple(checkpointer, run_id)
+    if tup is None:
+        raise ActionRefused(f"no run {run_id}")
+    if not pending:
+        raise ActionRefused(f"run {run_id} is not awaiting approval")
+    if decision not in ("approve", "reject"):
+        raise ActionRefused(f"unknown decision {decision!r} (use approve or reject)")
+    if decision == "reject" and not reason.strip():
+        raise ActionRefused("reject needs --reason")
+    values = tup.checkpoint["channel_values"]
+    proposal: HoldProposal = values["hold_proposal"]
+    register.records()  # raises RegisterCorrupt before anything is appended
+    if decision == "approve":
+        other = register.find_held(proposal.vendor, proposal.invoice_number)
+        if other is not None:
+            raise ActionRefused(f"invoice {proposal.invoice_number} already on hold (run {other.proposal.run_id})")
+    paused = next((e for e in reversed(tracer.events) if e.kind == "run_paused"), None)
+    now = datetime.now(timezone.utc)
+    wait_s = round((now - datetime.fromisoformat(paused.ts)).total_seconds(), 3) if paused else None
+    tracer.emit("run_resumed", "graph", run_id)
+    tracer.emit("approval", "await_approval", "granted" if decision == "approve" else "rejected", by=by, reason=reason)
+    graph = build_graph(load_pack_by_id(values["pack_id"]), llm, tracer, actions=True, checkpointer=checkpointer,
+                        register=register)
+    config = {"configurable": {"thread_id": run_id}}
+    try:
+        final: GraphState = graph.invoke(Command(resume={"decision": decision, "by": by, "reason": reason}),
+                                         config=config)
+    except Exception as exc:
+        tracer.emit("error", "graph", type(exc).__name__, error=str(exc)[:300])
+        raise
+    final.pop("__interrupt__", None)
+    final["tokens"], final["cost_usd"] = tracer.tokens, tracer.cost_usd
+    _emit_run_end(tracer, final, approval_wait_s=wait_s)
+    return final
+
+
+def list_pending(checkpointer) -> list[dict]:
+    """Every run whose latest checkpoint has a pending approval interrupt, oldest proposal first."""
+    # Collect thread ids first: SqliteSaver holds its (non-reentrant) lock while list() is being iterated.
+    thread_ids = list(dict.fromkeys(item.config["configurable"]["thread_id"] for item in checkpointer.list(None)))
+    out: list[dict] = []
+    for tid in thread_ids:
+        tup, pending = _pending_tuple(checkpointer, tid)
+        p = tup.checkpoint["channel_values"].get("hold_proposal") if pending else None
+        if p is None:
+            continue
+        out.append({"run_id": tid, "case_id": p.case_id, "invoice_number": p.invoice_number,
+                    "disputed_amount": p.disputed_amount, "currency": p.currency, "proposed_at": p.proposed_at})
+    return sorted(out, key=lambda d: (d["proposed_at"], d["run_id"]))
 
 
 def result_summary(state: GraphState) -> dict[str, Any]:

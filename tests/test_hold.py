@@ -1,0 +1,187 @@
+"""Payment hold end to end: graph pause (LangGraph interrupt), SQLite checkpoint, resume in a new session, register."""
+from __future__ import annotations
+
+import dataclasses
+import logging
+from pathlib import Path
+
+import pytest
+
+from verdictiq.actions.hold import ActionRefused, HoldProposal, Register, RegisterCorrupt
+from verdictiq.config import get_settings
+from verdictiq.graph import list_pending, open_checkpointer, resume_case, run_case
+from verdictiq.llm import MockLLM
+from verdictiq.models import CaseBundle, Verdict
+from verdictiq.rules.engine import load_pack_by_id
+from verdictiq.trace import Tracer, load_trace
+
+PACK = load_pack_by_id("freight_ratecard")
+CASES = Path(__file__).resolve().parents[1] / "data" / "cases"
+CASE_01, CASE_04 = CASES / "freight" / "case_01", CASES / "freight" / "case_04"
+H04 = CASES / "freight_harness" / "h04_duplicate_no_hold"
+
+
+@pytest.fixture
+def env(tmp_path):
+    runs = tmp_path / "runs"
+    cp = open_checkpointer(runs / "checkpoints.sqlite")
+    reg = Register(tmp_path / "holds" / "register.jsonl")
+    yield {"runs": runs, "cp": cp, "reg": reg, "db": runs / "checkpoints.sqlite"}
+    cp.conn.close()
+
+
+def _llm(**kw):
+    return MockLLM(get_settings("mock"), **kw)
+
+
+def _pause(env, case=CASE_04, llm=None):
+    tracer = Tracer(runs_dir=env["runs"])
+    state = run_case(case, PACK, llm or _llm(), tracer, actions=True, checkpointer=env["cp"], register=env["reg"])
+    return state, tracer
+
+
+def _resume(env, run_id, decision, cp=None, **kw):
+    tracer = Tracer(run_id=run_id, runs_dir=env["runs"], append=True)
+    return resume_case(run_id, decision, llm=_llm(), tracer=tracer, checkpointer=cp or env["cp"],
+                       register=env["reg"], **kw), tracer
+
+
+def test_pass_case_never_pauses(env):
+    state, tracer = _pause(env, CASE_01)
+    assert state["verdict"] == Verdict.PASS
+    assert state["action_status"] == "none"
+    assert state.get("hold_proposal") is None
+    assert tracer.events[-1].kind == "run_end"
+    assert not any(e.kind == "run_paused" for e in tracer.events)
+
+
+def test_non_overcharge_mismatch_no_hold(env):
+    state, tracer = _pause(env, H04)
+    assert state["verdict"] == Verdict.MISMATCH and state["overcharge"] == 0
+    assert state.get("hold_proposal") is None and state["action_status"] == "none"
+    assert tracer.events[-1].kind == "run_end"
+
+
+def test_overcharge_pauses_with_proposal(env):
+    state, tracer = _pause(env)
+    assert state["action_status"] == "awaiting_approval"
+    p = state["hold_proposal"]
+    assert p.disputed_amount == pytest.approx(623.04, abs=0.01)
+    assert p.lines[0].line_id == "L2" and p.lines[0].allowed_rate == 2170.00
+    assert p.run_id == tracer.run_id
+    events = load_trace(tracer.path)
+    assert events[-1].kind == "run_paused"
+    assert not any(e.kind == "run_end" for e in events)
+    assert events[-1].meta["active_ms"] >= 0
+    assert env["reg"].records() == []  # nothing is written before approval
+
+
+def test_approve_in_new_session_writes_held(env, caplog):
+    caplog.set_level(logging.WARNING)
+    state, tracer = _pause(env)
+    run_id = tracer.run_id
+    env["cp"].conn.close()
+    cp2 = open_checkpointer(env["db"])  # a new session on the same file
+    try:
+        final, tracer2 = _resume(env, run_id, "approve", cp=cp2, by="alice")
+        # the checkpoint round-tripped the Pydantic models and the Verdict enum
+        assert isinstance(final["bundle"], CaseBundle)
+        assert isinstance(final["hold_proposal"], HoldProposal)
+        assert final["verdict"] is Verdict.MISMATCH
+    finally:
+        cp2.conn.close()
+    env["cp"] = open_checkpointer(env["db"])  # for the fixture teardown
+    serde_warnings = [r.getMessage() for r in caplog.records if "msgpack" in r.getMessage() or "unregistered" in r.getMessage()
+                      or "Blocked" in r.getMessage()]
+    assert serde_warnings == []  # every state type is on the explicit allowlist
+    assert final["action_status"] == "held"
+    recs = env["reg"].records()
+    assert len(recs) == 1 and recs[0].decision == "held" and recs[0].by == "alice"
+    assert recs[0].proposal.disputed_amount == pytest.approx(623.04, abs=0.01)
+    events = load_trace(tracer2.path)
+    kinds = [e.kind for e in events]
+    assert kinds.count("run_end") == 1 and kinds[-1] == "run_end"
+    assert kinds.index("run_paused") < kinds.index("run_resumed") < kinds.index("approval") < kinds.index("action")
+    assert [e.seq for e in events] == list(range(1, len(events) + 1))
+    end = events[-1]
+    assert end.meta["approval_wait_s"] >= 0
+    assert end.meta["action_status"] == "held" and end.meta["recommendation"] == "hold_payment"
+    for key in ("tool_steps", "tool_errors", "retries"):
+        assert key in end.meta
+    approval = next(e for e in events if e.kind == "approval")
+    assert approval.name == "granted" and approval.meta["by"] == "alice"
+    action = next(e for e in events if e.kind == "action")
+    assert action.name == "written" and action.meta["decision"] == "held"
+    assert action.meta["path"] == str(env["reg"].path)
+
+
+def test_reject_requires_reason_and_writes_rejected(env):
+    _, tracer = _pause(env)
+    for blank in ("", "   "):
+        with pytest.raises(ActionRefused, match="reject needs --reason"):
+            _resume(env, tracer.run_id, "reject", reason=blank)
+    assert env["reg"].records() == []
+    final, _ = _resume(env, tracer.run_id, "reject", reason="rate agreed by phone")
+    assert final["action_status"] == "rejected"
+    recs = env["reg"].records()
+    assert len(recs) == 1 and recs[0].decision == "rejected" and recs[0].reason == "rate agreed by phone"
+    assert recs[0].by == "local-user"
+
+
+def test_double_hold_refused(env):
+    _, t1 = _pause(env)
+    _, t2 = _pause(env)
+    _resume(env, t1.run_id, "approve")
+    with pytest.raises(ActionRefused, match=f"already on hold \\(run {t1.run_id}\\)"):
+        _resume(env, t2.run_id, "approve")
+    assert len(env["reg"].records()) == 1
+
+
+def test_resume_unknown_or_decided_run_refused(env):
+    with pytest.raises(ActionRefused, match="no run nope-123"):
+        _resume(env, "nope-123", "approve")
+    _, t1 = _pause(env)
+    _resume(env, t1.run_id, "approve")
+    with pytest.raises(ActionRefused, match="is not awaiting approval"):
+        _resume(env, t1.run_id, "approve")
+    _, tpass = _pause(env, CASE_01)
+    with pytest.raises(ActionRefused, match="is not awaiting approval"):
+        _resume(env, tpass.run_id, "approve")
+    assert len(env["reg"].records()) == 1
+
+
+def test_corrupt_register_refuses_approve(env):
+    _, tracer = _pause(env)
+    env["reg"].path.parent.mkdir(parents=True, exist_ok=True)
+    env["reg"].path.write_text("{not json\n", encoding="utf-8")
+    with pytest.raises(RegisterCorrupt, match="line 1"):
+        _resume(env, tracer.run_id, "approve")
+    assert env["reg"].path.read_text(encoding="utf-8") == "{not json\n"
+    assert [p["run_id"] for p in list_pending(env["cp"])] == [tracer.run_id]  # still awaiting
+
+
+def test_list_pending(env):
+    _, t1 = _pause(env)
+    _, t2 = _pause(env)
+    _pause(env, CASE_01)  # a finished run is not pending
+    pending = list_pending(env["cp"])
+    assert {p["run_id"] for p in pending} == {t1.run_id, t2.run_id}
+    p = pending[0]
+    assert set(p) == {"run_id", "case_id", "invoice_number", "disputed_amount", "currency", "proposed_at"}
+    assert p["case_id"] == "case_04" and p["disputed_amount"] == pytest.approx(623.04, abs=0.01)
+    _resume(env, t1.run_id, "approve")
+    assert [p["run_id"] for p in list_pending(env["cp"])] == [t2.run_id]
+
+
+def test_budget_stop_still_proposes_hold(env):
+    """A budget stop mid-run still ends in the deterministic MISMATCH and a hold proposal."""
+    try:  # Task 6 cost cap: $0.09 per call against a $0.10 cap
+        llm = _llm(tokens=(20000, 2000))
+    except TypeError:  # before Task 6: the per-run LLM call cap gives the same budget stop path
+        llm = MockLLM(dataclasses.replace(get_settings("mock"), max_llm_calls=1))
+    state, tracer = _pause(env, llm=llm)
+    assert any(e.kind in ("budget_stop", "error") and "budget" in (e.name + str(e.error)) for e in tracer.events) \
+        or any(e.kind == "budget_stop" for e in tracer.events)
+    assert state["verdict"] == Verdict.MISMATCH
+    assert state["action_status"] == "awaiting_approval"
+    assert state["hold_proposal"].disputed_amount == pytest.approx(623.04, abs=0.01)

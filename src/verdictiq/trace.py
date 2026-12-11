@@ -20,7 +20,8 @@ from .config import RUNS_DIR
 MAX_FIELD_CHARS = 400
 
 EventKind = Literal["run_start", "node", "llm_call", "tool_call", "decision", "error", "run_end",
-                     "tool_error", "retry", "budget_stop"]
+                     "tool_error", "retry", "budget_stop",
+                     "run_paused", "run_resumed", "approval", "action"]
 
 
 def truncate(value: Any, limit: int = MAX_FIELD_CHARS) -> Any:
@@ -52,15 +53,24 @@ class TraceEvent(BaseModel):
 
 class Tracer:
     def __init__(self, run_id: str | None = None, runs_dir: Path = RUNS_DIR,
-                 on_event: Callable[[TraceEvent], None] | None = None, write: bool = True):
+                 on_event: Callable[[TraceEvent], None] | None = None, write: bool = True, append: bool = False):
+        """append=True continues an existing trace file (a resumed run): earlier events are loaded, seq continues,
+        and elapsed_ms starts from the active_ms recorded by the last run_paused event."""
         self.run_id = run_id or datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         self.events: list[TraceEvent] = []
         self.on_event = on_event
         self.path: Path | None = None
+        self._prior_active_ms = 0.0
         if write:
             runs_dir.mkdir(parents=True, exist_ok=True)
             self.path = runs_dir / f"{self.run_id}.jsonl"
-            self.path.write_text("", encoding="utf-8")
+            if append and self.path.is_file():
+                self.events = load_trace(self.path)
+            else:
+                self.path.write_text("", encoding="utf-8")
+        paused = next((e for e in reversed(self.events) if e.kind == "run_paused"), None)
+        if paused is not None:
+            self._prior_active_ms = float(paused.meta.get("active_ms", 0.0) or 0.0)
         self._t0 = time.perf_counter()
 
     def emit(self, kind: EventKind, node: str, name: str = "", *, input: Any = None, output: Any = None,
@@ -104,14 +114,40 @@ class Tracer:
 
     @property
     def elapsed_ms(self) -> float:
-        return round((time.perf_counter() - self._t0) * 1000, 1)
+        """Active time: earlier sessions (from the last run_paused) plus this session. Approval wait is excluded."""
+        return round(self._prior_active_ms + (time.perf_counter() - self._t0) * 1000, 1)
+
+    def count(self, kind: str) -> int:
+        return sum(1 for e in self.events if e.kind == kind)
 
 
 # --- Rich live printer ------------------------------------------------------------
 _KIND_STYLE = {
     "run_start": "bold cyan", "node": "cyan", "llm_call": "magenta", "tool_call": "yellow",
     "decision": "green", "error": "bold red", "run_end": "bold cyan",
+    "tool_error": "red", "retry": "yellow", "budget_stop": "red", "guard": "magenta",
+    "approval": "bold", "action": "bold", "run_paused": "dim", "run_resumed": "dim",
 }
+
+
+def _detail(e: TraceEvent) -> str:
+    """One-line detail for the harness event kinds; falls back to output / error."""
+    m = e.meta
+    if e.kind == "tool_error":
+        return f"{m.get('error_type', 'error')}: {e.error or ''}"
+    if e.kind == "retry":
+        return f"{e.name} attempt {m.get('attempt', '?')} backoff {float(m.get('backoff_ms', 0) or 0):.0f} ms"
+    if e.kind == "budget_stop":
+        return f"cap {m.get('cap', e.name)} value {m.get('value', '?')} limit {m.get('limit', '?')}"
+    if e.kind == "approval":
+        return f"{e.name} by {m.get('by', '?')}" + (f": {m['reason']}" if m.get("reason") else "")
+    if e.kind == "action":
+        return f"{m.get('decision', '')} -> {m.get('path', '')}"
+    if e.kind == "run_paused":
+        return f"awaiting approval · active {float(m.get('active_ms', 0) or 0):.0f} ms"
+    if e.kind == "run_resumed":
+        return "resumed"
+    return e.error or (e.output if isinstance(e.output, str) else json.dumps(e.output, default=str) if e.output is not None else "")
 
 
 def rich_printer(console: Console) -> Callable[[TraceEvent], None]:
@@ -143,7 +179,9 @@ def trace_table(events: list[TraceEvent]) -> Table:
     for col in ("#", "kind", "node", "name", "tokens", "ms", "cost $", "output / error"):
         table.add_column(col, overflow="fold")
     for e in events:
-        out = e.error or (e.output if isinstance(e.output, str) else json.dumps(e.output, default=str) if e.output is not None else "")
+        out = _detail(e)
         table.add_row(str(e.seq), e.kind, e.node, e.name, f"{e.tokens_in}+{e.tokens_out}" if (e.tokens_in or e.tokens_out) else "",
-                      f"{e.latency_ms:.0f}" if e.latency_ms else "", f"{e.cost_usd:.4f}" if e.cost_usd else "", str(out)[:160])
+                      f"{e.latency_ms:.0f}" if e.latency_ms else "", f"{e.cost_usd:.4f}" if e.cost_usd else "", str(out)[:160],
+                      style=_KIND_STYLE.get(e.kind) if e.kind not in ("node", "run_start", "run_end", "llm_call",
+                                                                       "tool_call", "decision") else None)
     return table
