@@ -337,22 +337,20 @@ On an overcharge `MISMATCH`, the run pauses. Nothing is written until a person d
 
 `--by` defaults to `local-user`. A second hold for the same vendor and invoice number is refused.
 
-Example session (ids and amounts are illustrative):
+Example session (the run id and timestamps differ on each run; a real mock-mode trace and register are in `runs/sample/case_04_hold_mock.jsonl` and `holds/sample/register.jsonl`):
 
 ```text
-$ verdictiq run --case case_04
-... MISMATCH, overcharge 623.04 USD
-Recommendation: Hold payment; ask the vendor for a credit note of 623.04 USD.
-AWAITING_APPROVAL · run 20261211-101500-case_04
+$ verdictiq run --case case_04 --llm mock
+... case_04 -> MISMATCH, overcharge 623.04 USD
+... Payment hold proposal (invoice NWF-INV-5237, 623.04 USD of 14997.19)
+AWAITING_APPROVAL · run 20261211-113443-c7e15b
+approve: verdictiq approve 20261211-113443-c7e15b   reject: verdictiq reject 20261211-113443-c7e15b --reason "..."
 
-$ verdictiq pending
-run_id                     invoice    disputed   age
-20261211-101500-case_04    INV-1004   623.04     2m
-
-$ verdictiq approve 20261211-101500-case_04
-HELD · INV-1004 · 623.04 USD · by local-user
+$ verdictiq approve 20261211-113443-c7e15b
+HELD · NWF-INV-5237 · 623.04 USD · register holds/register.jsonl
 
 $ verdictiq holds
+(Hold register table: decided at, decision held, invoice NWF-INV-5237, vendor Northwind Freight Ltd, amount 623.04 USD, by local-user)
 ```
 
 ### Fault injection
@@ -374,9 +372,9 @@ Each ends in a traced outcome. Check with `verdictiq show-trace`.
 
 | Metric | Real model (SubAPI), 51 cases |
 |---|---|
-| Verdict accuracy | {{REAL_ACCURACY}} |
-| Avg / p95 cost per case | {{AVG_COST}} / {{P95_COST}} |
-| Avg / p95 latency per case | {{AVG_LATENCY}} / {{P95_LATENCY}} |
+| Verdict accuracy | 51/51 (100%) verdicts; failed-rules, overcharge and recommendation accuracy 100%; false alarms 0%; missed mismatches 0% |
+| Avg / p95 cost per case | $0.0221 / $0.0444 |
+| Avg / p95 latency per case | 22.1 s / 44.4 s |
 
 Details, failure categories and metric definitions are in [EVALS.md](EVALS.md).
 

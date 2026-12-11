@@ -361,3 +361,17 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 **Alternatives.** Rename the events to the spec's flat names. Rejected: it would add new `kind` values for one event each.
 
 **Consequences.** To find a spec event in a trace, filter on kind and name. The q11 template-guard item from "Monday's findings" is now fixed (the NEEDS_REVIEW guard accepts "NEEDS_REVIEW"), so the mock eval no longer counts a `hallucinated` on q11.
+
+---
+
+## 2026-12-11 — Cost and latency rose versus Week 1
+
+**Context.** Week 1 real-model baseline: avg 17.5 s per case, about $0.015, about 3.9k tokens per case. The Week 2 51-case real run: avg 22.1 s, $0.0221, about 6.1k tokens per invoice (137 LLM calls).
+
+**Causes.**
+- The system prompt now carries the declared tool schemas.
+- The fallback completion runs every unrun tool before a MISMATCH, trading cost for zero silent misses.
+
+**Decision.** Accept the trade-off. The extra cost buys 0% missed mismatches.
+
+**Consequences.** Next step: trim the tool-menu prompt.

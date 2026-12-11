@@ -96,8 +96,19 @@ Real model, 51 cases, 2026-12-11.
 
 | Metric | Value |
 |---|---|
-| Verdict accuracy | {{REAL_ACCURACY}} |
-| Avg / p95 cost per case | {{AVG_COST}} / {{P95_COST}} |
-| Avg / p95 latency per case | {{AVG_LATENCY}} / {{P95_LATENCY}} |
+| Verdict accuracy | 51/51 (100%) verdicts; failed-rules, overcharge and recommendation accuracy 100%; false alarms 0%; missed mismatches 0% |
+| Avg / p95 cost per case | $0.0221 / $0.0444 |
+| Avg / p95 latency per case | 22.1 s / 44.4 s |
+
+Also: 137 LLM calls in total, about 6.1k tokens per invoice on average, and a total cost of about $1.13.
 
 Gate: 100% verdict accuracy and 0% false alarms on all 51 cases.
+
+### Failure categories in the real run
+
+hallucinated = 5 (case_01, case_05, q05, q22, h11)
+
+- These are cases where the explanation guard rejected the LLM's wording and the template explanation was used.
+- Every verdict was still correct.
+- The guard is deliberately strict. Loosening it safely is a Week 3 item.
+- The mock run now has no failure categories.
