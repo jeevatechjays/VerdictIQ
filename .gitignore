@@ -14,6 +14,10 @@ build/
 runs/*
 !runs/sample/
 
+# Payment-hold register (keep the sample)
+holds/*
+!holds/sample/
+
 # Eval reports (keep placeholder and samples)
 evals/reports/*
 !evals/reports/.gitkeep
