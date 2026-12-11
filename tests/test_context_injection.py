@@ -116,3 +116,14 @@ def test_investigate_llm_call_carries_prompt_chars(tmp_path):
     _, tracer = _run(CASES["case_12"], tmp_path)
     calls = [e for e in tracer.events if e.kind == "llm_call" and e.name == "investigate"]
     assert calls and all(e.meta["prompt_chars"] <= 6000 for e in calls)
+
+
+def test_injection_scanned_on_fallback_path(tmp_path):
+    """The model concludes at once, so only the deterministic fallback reads the amendment note."""
+    h01 = Path(__file__).resolve().parents[1] / "data/cases/freight_harness/h01_injection_amendment_note"
+    policy = lambda purpose, ctx: ({"tool": "conclude", "args": {}, "reason": "done"}
+                                   if purpose == "investigate" else {"explanation": ctx.get("template_explanation", "")})
+    tracer = Tracer(runs_dir=tmp_path / "runs", write=False)
+    state = run_case(h01, PACK, MockLLM(get_settings("mock"), policy), tracer)
+    assert any(e.kind == "guard" and e.name == "injection_suspected" for e in tracer.events)
+    assert state["warnings"]

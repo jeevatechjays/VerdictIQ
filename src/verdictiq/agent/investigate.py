@@ -119,17 +119,12 @@ class Investigator:
             self.tracer.emit("tool_call", "investigate", tool,
                              input={"rule": result.rule_id, "line": result.line_id, "reason": decision.reason},
                              output=f"[{out.outcome}] {out.observation}")
-            hits = scan(out.untrusted)
-            if hits:
-                doc_id = (out.evidence[0].doc_id if out.evidence else None) or result.line_id or "document"
-                self.tracer.emit("guard", "investigate", "injection_suspected", patterns=hits, tool=tool)
-                warnings.append(f"Possible prompt injection in {doc_id} ({', '.join(hits)}); "
-                                f"text was treated as data.")
+            self._guard(out, tool, result, warnings)
             if out.outcome in ("explained", "conflict"):
                 resolution = out.outcome  # type: ignore[assignment]
                 break  # code-side stop: no further model call needed
         if resolution not in ("explained", "conflict"):
-            resolution = self._complete(result, ctx, steps, succeeded, llm_down)
+            resolution = self._complete(result, ctx, steps, succeeded, llm_down, warnings)
         remaining = 0.0 if resolution == "explained" else float(state.get("remaining") or 0.0)
         # The model's own rejected calls are noise for the reader; keep error steps only when they decided the result.
         summary = "; ".join(s.observation for s in steps if s.action != "conclude"
@@ -145,13 +140,22 @@ class Investigator:
         steps.append(InvestigationStep(step=n, rule_id=result.rule_id, line_id=result.line_id, action=tool,
                                        args=args, reason=reason, outcome="error", observation=_error_observation(err)))
 
+    def _guard(self, out: InvestigationStep, tool: str, result: RuleResult, warnings: list[str]) -> None:
+        """Scan a successful step's untrusted document text; warn (never change the verdict) on a hit."""
+        hits = scan(out.untrusted)
+        if not hits:
+            return
+        doc_id = (out.evidence[0].doc_id if out.evidence else None) or result.line_id or "document"
+        self.tracer.emit("guard", "investigate", "injection_suspected", patterns=hits, tool=tool)
+        warnings.append(f"Possible prompt injection in {doc_id} ({', '.join(hits)}); text was treated as data.")
+
     def _known_good_args(self, tool: str, result: RuleResult) -> dict[str, Any]:
         if tool == "find_credit_note":
             return {"invoice_number": self.bundle.invoice.invoice_number, "line_id": result.line_id}
         return {"line_id": result.line_id}
 
     def _complete(self, result: RuleResult, ctx: ToolContext, steps: list[InvestigationStep], succeeded: set[str],
-                  llm_down: str | None) -> Resolution:
+                  llm_down: str | None, warnings: list[str] | None = None) -> Resolution:
         """Fallback completion: run, without the LLM and without a step cap, every tool not yet run successfully.
         No line may be called unexplained until all of them have run. Code decides the outcome as usual."""
         unrun = [t for t in FALLBACK_ORDER if t not in succeeded]
@@ -176,6 +180,7 @@ class Investigator:
             self.tracer.emit("tool_call", "investigate", tool,
                              input={"rule": result.rule_id, "line": result.line_id, "reason": "fallback"},
                              output=f"[{out.outcome}] {out.observation}", mode="fallback")
+            self._guard(out, tool, result, warnings if warnings is not None else [])
             if out.outcome in ("explained", "conflict"):
                 return out.outcome  # type: ignore[return-value]
         return "unexplained"
