@@ -165,7 +165,7 @@ class Investigator:
 
     def _guard(self, out: InvestigationStep, tool: str, result: RuleResult, warnings: list[str]) -> None:
         """Scan a successful step's untrusted document text; warn (never change the verdict) on a hit."""
-        hits = scan(out.untrusted)
+        hits = scan([*out.untrusted, out.observation])  # observations embed document identifiers
         if not hits:
             return
         doc_id = (out.evidence[0].doc_id if out.evidence else None) or result.line_id or "document"

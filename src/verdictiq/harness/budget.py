@@ -60,6 +60,16 @@ class RunBudget:
         if elapsed >= self.max_run_seconds:
             self._raise("wall_time", round(elapsed, 1), self.max_run_seconds)
 
+    def remaining_seconds(self) -> float:
+        return self.max_run_seconds - (self.clock() - self._t0)
+
+    def check_wait(self, wait: float) -> None:
+        """Before a retry sleep: stop (wall_time) if the run is out of time or `wait` seconds would not fit."""
+        self._check_stopped_and_time()
+        remaining = self.remaining_seconds()
+        if remaining < wait:
+            self._raise("wall_time", round(self.max_run_seconds - remaining, 1), self.max_run_seconds)
+
     def check_llm(self) -> None:
         self._check_stopped_and_time()
         if self.llm_calls >= self.max_llm_calls:
