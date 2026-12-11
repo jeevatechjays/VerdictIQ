@@ -61,14 +61,14 @@ class Register:
         if not self.path.exists():
             return []
         out: list[HoldRecord] = []
-        with self.path.open("r", encoding="utf-8") as fh:
-            for n, line in enumerate(fh, start=1):
+        for n, raw in enumerate(self.path.read_bytes().split(b"\n"), start=1):
+            try:
+                line = raw.decode("utf-8")
                 if not line.strip():
                     continue
-                try:
-                    out.append(HoldRecord.model_validate_json(line))
-                except (ValidationError, ValueError) as exc:
-                    raise RegisterCorrupt(f"register {self.path} is corrupt at line {n}: {str(exc)[:120]}") from exc
+                out.append(HoldRecord.model_validate_json(line))
+            except (ValidationError, ValueError) as exc:  # UnicodeDecodeError is a ValueError
+                raise RegisterCorrupt(f"register {self.path} is corrupt at line {n}: {str(exc)[:120]}") from exc
         return out
 
     def find_held(self, vendor: str, invoice_number: str) -> HoldRecord | None:
@@ -92,6 +92,7 @@ def _num(x: Any) -> float | None:
 def build_proposal(state: dict, run_id: str) -> HoldProposal:
     """One HoldLine per overcharged line. Only structured fields are copied; no Evidence.text."""
     from ..graph import template_explanation  # local import: graph imports this module
+    from ..recommend import recommend
 
     bundle = state["bundle"]
     inv = bundle.invoice
@@ -109,7 +110,10 @@ def build_proposal(state: dict, run_id: str) -> HoldProposal:
         diff = i.remaining_overcharge if i is not None else (r.difference or 0.0)
         if not math.isfinite(diff) or diff <= 0:
             continue
-        if r.line_id not in best or diff > best[r.line_id][0]:
+        prev = best.get(r.line_id)
+        # R1 (base rate) and R8 (rate in force) can fail on the same line with the same remaining difference;
+        # on a tie prefer R8 so allowed_rate / clause are the in-force rate and its amendment.
+        if prev is None or diff > prev[0] + 1e-9 or (abs(diff - prev[0]) <= 1e-9 and r.rule_id == "R8"):
             best[r.line_id] = (diff, r)
 
     lines: list[HoldLine] = []
@@ -132,6 +136,6 @@ def build_proposal(state: dict, run_id: str) -> HoldProposal:
         run_id=run_id, case_id=state["case_id"], invoice_number=inv.invoice_number, vendor=inv.vendor,
         contract_number=(contract.contract_number if contract else inv.contract_number) or "",
         invoice_total=inv.total, disputed_amount=disputed, currency=inv.currency, lines=lines,
-        next_step=f"Ask {inv.vendor} for a credit note of {disputed:.2f} {inv.currency}.",
+        next_step=recommend(state).text,  # the Task 8 hold_payment text, one source of truth
         reason=template_explanation(state),
         proposed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
