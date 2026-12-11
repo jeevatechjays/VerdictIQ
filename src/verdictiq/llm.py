@@ -3,17 +3,19 @@
 SubAPI rules we follow (see DECISIONS.md):
 - Chat Completions only; no temperature/top_p/max_tokens/stop/seed or any other unknown field.
 - No native tool calling: we ask for a JSON object (response_format json_object) and validate it with Pydantic.
-- timeout=VERDICTIQ_LLM_TIMEOUT_S (150), max_retries=0 in the SDK; we retry only HTTP 429, honouring
-  Retry-After, at most 2 times. Each retry is traced as an `error` event named `rate_limited`.
+- timeout=VERDICTIQ_LLM_TIMEOUT_S (150), max_retries=0 in the SDK; we retry (VERDICTIQ_LLM_MAX_RETRIES total
+  attempts, default 3, backoff 1/2/4 s capped at 8 s) only on read timeout, HTTP 5xx, a connection dropped
+  mid-request and 429 (honouring Retry-After). Each retry is traced as a `retry` event.
 - Per-run call budget (VERDICTIQ_MAX_LLM_CALLS, default 12): call `reset_budget()` at run start;
   exceeding it raises LLMBudgetExceeded before any request is sent.
 """
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 import httpx
 import openai
@@ -31,6 +33,16 @@ class LLMUnavailable(RuntimeError):
 
 class LLMError(RuntimeError):
     """The call failed or returned output we could not validate."""
+
+
+class LLMTransient(LLMError):
+    """A retryable failure (timeout, 5xx, dropped connection, 429). Raised by _chat; retried by _chat_with_retry."""
+
+    def __init__(self, message: str, reason: Literal["timeout", "http_5xx", "connection_dropped", "rate_limited"],
+                 retry_after: float | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.retry_after = retry_after
 
 
 class LLMBudgetExceeded(LLMError):
@@ -58,6 +70,11 @@ def extract_json(text: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise json.JSONDecodeError("not a JSON object", text, 0)
     return obj
+
+
+def backoff_s(attempt: int) -> float:
+    """Seconds to wait after failed attempt `attempt` (1-based): 1, 2, 4, capped at 8, with +/-20% jitter."""
+    return min(1.0 * 2 ** (attempt - 1), 8.0) * random.uniform(0.8, 1.2)
 
 
 class BaseLLM:
@@ -89,6 +106,25 @@ class BaseLLM:
               context: dict[str, Any]) -> tuple[str, int, int]:
         raise NotImplementedError
 
+    def _chat_with_retry(self, messages: list[dict[str, str]], *, model: str, json_mode: bool,
+                         context: dict[str, Any]) -> tuple[str, int, int]:
+        """Call _chat, retrying LLMTransient up to settings.max_retries total attempts with backoff."""
+        max_attempts = max(1, self.settings.max_retries)
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return self._chat(messages, model=model, json_mode=json_mode, context=context)
+            except LLMTransient as exc:
+                if attempt >= max_attempts:
+                    raise LLMError(f"{exc.reason}: retries exhausted ({attempt} attempts)") from None
+                if exc.reason == "rate_limited" and exc.retry_after is not None:
+                    wait = min(exc.retry_after, 60.0)
+                else:
+                    wait = backoff_s(attempt)
+                self._pending_events.append({"kind": "retry", "name": exc.reason, "attempt": attempt,
+                                             "backoff_ms": wait * 1000, "error": str(exc)[:200]})
+                time.sleep(wait)
+        raise LLMError("retries exhausted")  # pragma: no cover
+
     def cost(self, tokens_in: int, tokens_out: int) -> float:
         s = self.settings
         return tokens_in / 1e6 * s.cost_in_per_mtok + tokens_out / 1e6 * s.cost_out_per_mtok
@@ -108,7 +144,7 @@ class BaseLLM:
                 raise
             t0 = time.perf_counter()
             try:
-                text, tin, tout = self._chat(messages, model=model, json_mode=True, context=context or {})
+                text, tin, tout = self._chat_with_retry(messages, model=model, json_mode=True, context=context or {})
             except LLMUnavailable:
                 self._flush_events(tracer, node)
                 tracer.emit("error", node, purpose, error="endpoint unreachable")
@@ -150,32 +186,29 @@ class SubAPILLM(BaseLLM):
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        for attempt in range(self.settings.max_429_retries + 1):
-            try:
-                resp = self.client.chat.completions.create(**kwargs)
-            # Order matters: APITimeoutError subclasses APIConnectionError.
-            except (openai.APITimeoutError, httpx.TimeoutException) as exc:
-                # The SDK may use its own httpx build, so match the cause by class name.
-                if "ConnectTimeout" in (type(exc).__name__, type(exc.__cause__).__name__):
-                    raise LLMUnavailable(unreachable_message(self.settings.base_url)) from None  # never connected
-                raise LLMError(f"timed out after {self.settings.timeout_s:.0f}s") from None
-            except openai.RateLimitError as exc:
-                if attempt >= self.settings.max_429_retries:
-                    raise LLMError(f"rate limited (429) after {attempt} retries: {str(exc.message)[:160]}") from None
-                wait = _retry_after(exc.response, attempt)
-                self._pending_events.append({"kind": "error", "name": "rate_limited",
-                                             "error": f"HTTP 429, retry {attempt + 1} in {wait:.1f}s",
-                                             "retry_after": wait, "attempt": attempt + 1})
-                time.sleep(wait)
-                continue
-            except (openai.APIConnectionError, httpx.ConnectError):
+        try:
+            resp = self.client.chat.completions.create(**kwargs)
+        # Order matters: APITimeoutError subclasses APIConnectionError.
+        except (openai.APITimeoutError, httpx.TimeoutException) as exc:
+            # The SDK may use its own httpx build, so match the cause by class name.
+            if "ConnectTimeout" in (type(exc).__name__, type(exc.__cause__).__name__):
+                raise LLMUnavailable(unreachable_message(self.settings.base_url)) from None  # never connected
+            raise LLMTransient(f"timed out after {self.settings.timeout_s:.0f}s", "timeout") from None
+        except openai.RateLimitError as exc:
+            raise LLMTransient(f"HTTP 429: {str(exc.message)[:160]}", "rate_limited",
+                               _header_retry_after(exc.response)) from None
+        except (openai.APIConnectionError, httpx.TransportError) as exc:
+            if _is_connect_failure(exc):
                 raise LLMUnavailable(unreachable_message(self.settings.base_url)) from None
-            except openai.APIStatusError as exc:
-                raise LLMError(f"HTTP {exc.status_code}: {str(exc.message)[:200]}") from None
-            except (openai.APIError, ValueError, TypeError) as exc:  # e.g. HTML body / undecodable JSON
-                raise LLMError(f"malformed reply from gateway: {type(exc).__name__}: {str(exc)[:160]}") from None
-            return _parse_completion(resp)
-        raise LLMError("rate limited (429): retries exhausted")  # pragma: no cover
+            raise LLMTransient(f"connection dropped: {type(exc.__cause__ or exc).__name__}",
+                               "connection_dropped") from None
+        except openai.APIStatusError as exc:
+            if exc.status_code >= 500:
+                raise LLMTransient(f"HTTP {exc.status_code}: {str(exc.message)[:160]}", "http_5xx") from None
+            raise LLMError(f"HTTP {exc.status_code}: {str(exc.message)[:200]}") from None
+        except (openai.APIError, ValueError, TypeError) as exc:  # e.g. HTML body / undecodable JSON
+            raise LLMError(f"malformed reply from gateway: {type(exc).__name__}: {str(exc)[:160]}") from None
+        return _parse_completion(resp)
 
     def ping(self) -> None:
         """Cheap reachability check (GET /health, no model call)."""
@@ -207,13 +240,22 @@ def _parse_completion(resp: Any) -> tuple[str, int, int]:
         raise LLMError(f"malformed reply from gateway: {type(exc).__name__}: {str(exc)[:160]}") from None
 
 
-def _retry_after(response: httpx.Response | None, attempt: int) -> float:
+def _header_retry_after(response: httpx.Response | None) -> float | None:
     try:
-        value = float(response.headers.get("retry-after", "")) if response is not None else None
+        return float(response.headers.get("retry-after", "")) if response is not None else None
     except ValueError:
-        value = None
-    backoff = 2.0 * (2 ** attempt)
-    return min(value if value is not None else backoff, 60.0)
+        return None
+
+
+def _is_connect_failure(exc: BaseException) -> bool:
+    """True when we never reached the server (connection refused / DNS / connect timeout)."""
+    seen = 0
+    while exc is not None and seen < 5:
+        if type(exc).__name__ in ("ConnectError", "ConnectTimeout"):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
 
 
 # --- Mock --------------------------------------------------------------------------
