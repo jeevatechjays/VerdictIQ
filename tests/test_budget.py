@@ -131,3 +131,27 @@ def test_max_steps_per_investigation_from_settings():
     assert sum(1 for e in tracer.events if e.kind == "llm_call" and e.name == "investigate") == 1
     assert state["verdict"] == Verdict.MISMATCH
     assert not _stops(tracer)  # the per-investigation cap is a normal ending, not a run stop
+
+
+def test_retries_stop_at_wall_time_cap(monkeypatch):
+    """Backoff sleeps count against max_run_seconds: no retry or sleep may run past the cap."""
+    from verdictiq.llm import LLMTransient
+
+    now = [0.0]
+    monkeypatch.setattr(budget_mod, "time", types.SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr("verdictiq.llm.time.sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr("verdictiq.llm.random.uniform", lambda a, b: 1.0)  # backoff 1 s, then 2 s
+    attempts = []
+
+    class Flaky(MockLLM):
+        def _chat(self, messages, *, model, json_mode, context):
+            attempts.append(now[0])
+            raise LLMTransient("boom", "http_5xx")
+
+    llm = Flaky(dataclasses.replace(get_settings("mock"), max_run_seconds=1.5))
+    state, tracer = _run(CASES["case_04"], llm)
+    stops = _stops(tracer)
+    assert len(stops) == 1 and stops[0].meta["cap"] == "wall_time"
+    assert len(attempts) == 2 and now[0] == 1.0  # one retry after a 1 s sleep; the 2 s wait would not fit
+    assert state["verdict"] == Verdict.MISMATCH
+    assert state["overcharge"] == pytest.approx(623.04, abs=0.01)

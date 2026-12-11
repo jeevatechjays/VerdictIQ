@@ -117,6 +117,19 @@ class BaseLLM:
                             limit=exc.limit, purpose=purpose)
             raise
 
+    def _check_wait(self, wait: float, context: dict[str, Any]) -> None:
+        """Wall-time check between retry attempts; queues the one budget_stop event (flushed by complete_json)."""
+        if self.budget is None:
+            return
+        try:
+            self.budget.check_wait(wait)
+        except LLMBudgetExceeded as stop:
+            if getattr(stop, "first", False):
+                self._pending_events.append({"kind": "budget_stop", "name": stop.cap, "error": str(stop),
+                                             "cap": stop.cap, "value": stop.value, "limit": stop.limit,
+                                             "purpose": context.get("purpose", "")})
+            raise
+
     def _spend_call(self) -> None:
         if self.calls_made >= self.max_calls:
             raise LLMBudgetExceeded(f"LLM call budget exceeded ({self.max_calls} calls per run)")
@@ -150,9 +163,12 @@ class BaseLLM:
                     wait = min(exc.retry_after, 60.0)
                 else:
                     wait = backoff_s(attempt)
+                self._check_wait(wait, context)  # a retry must not outlive the wall-time cap
                 self._pending_events.append({"kind": "retry", "name": exc.reason, "attempt": attempt,
                                              "backoff_ms": wait * 1000, "error": str(exc)[:200]})
                 time.sleep(wait)
+                if self.budget is not None:
+                    self._check_wait(0.0, context)  # slept past the cap (e.g. a long Retry-After): no retry
         raise LLMError("retries exhausted")  # pragma: no cover
 
     def cost(self, tokens_in: int, tokens_out: int) -> float:
