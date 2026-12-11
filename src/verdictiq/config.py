@@ -8,10 +8,22 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RUNS_DIR = REPO_ROOT / "runs"
-HOLDS_DIR = REPO_ROOT / "holds"
 
 load_dotenv(REPO_ROOT / ".env")
+
+
+def runs_dir() -> Path:
+    """Trace + checkpoint folder. VERDICTIQ_RUNS_DIR overrides it; read at call time so tests can monkeypatch."""
+    return Path(os.getenv("VERDICTIQ_RUNS_DIR") or REPO_ROOT / "runs")
+
+
+def holds_dir() -> Path:
+    """Hold-register folder. VERDICTIQ_HOLDS_DIR overrides it; read at call time."""
+    return Path(os.getenv("VERDICTIQ_HOLDS_DIR") or REPO_ROOT / "holds")
+
+
+RUNS_DIR = runs_dir()    # import-time defaults (kept for existing callers)
+HOLDS_DIR = holds_dir()
 
 
 @dataclass(frozen=True)

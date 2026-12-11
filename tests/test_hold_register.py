@@ -13,6 +13,7 @@ from verdictiq.rules.engine import load_pack_by_id
 from verdictiq.trace import Tracer
 
 CASE_04 = Path(__file__).resolve().parents[1] / "data" / "cases" / "freight" / "case_04"
+HARNESS = Path(__file__).resolve().parents[1] / "data" / "cases" / "freight_harness"
 
 
 @pytest.fixture(scope="module")
@@ -33,7 +34,8 @@ def test_proposal_from_case_04(state):
     assert p.lines[0].allowed_rate == 2170.00
     assert p.lines[0].billed_rate == 2325.76
     assert p.lines[0].clause == "Schedule A, clause 3.6"
-    assert p.next_step == f"Ask {p.vendor} for a credit note of 623.04 {p.currency}."
+    assert p.next_step == state["recommendation"].text  # the Task 8 hold_payment text
+    assert p.next_step == f"Hold payment; ask {p.vendor} for a credit note of 623.04 {p.currency}."
     assert p.reason
     dump = p.model_dump_json()
     for r in state["rule_results"]:
@@ -78,3 +80,27 @@ def test_corrupt_line_raises(tmp_path):
 
 def test_missing_file_is_empty(tmp_path):
     assert Register(tmp_path / "nope" / "r.jsonl").records() == []
+
+
+def test_corrupt_utf8_raises(tmp_path):
+    path = tmp_path / "r.jsonl"
+    path.write_bytes(b"\xff\xfe not utf-8\n")
+    with pytest.raises(RegisterCorrupt, match="line 1"):
+        Register(path).records()
+
+
+@pytest.mark.parametrize("case, credit_note", [("h03_injection_note_on_overcharge", False),
+                                               ("h07_amendment_partly_explains", True)])
+def test_proposal_uses_rate_in_force_when_r1_and_r8_tie(case, credit_note):
+    """R1 (base) and R8 (in force) fail on the same line with the same remaining difference: use R8's rate."""
+    st = run_case(HARNESS / case, load_pack_by_id("freight_ratecard"), MockLLM(get_settings("mock")), Tracer(write=False))
+    p = build_proposal(st, "run-1")
+    assert len(p.lines) == 1
+    ln = p.lines[0]
+    assert ln.allowed_rate == 2080.0
+    assert ln.clause and "Amendment A1" in ln.clause and ln.doc_id.startswith("AMD-")
+    if not credit_note:
+        assert (ln.billed_rate - ln.allowed_rate) * ln.quantity == pytest.approx(ln.difference, abs=0.01)
+    else:  # a partial credit note reduces the remaining amount below the rate difference
+        assert ln.difference < (ln.billed_rate - ln.allowed_rate) * ln.quantity
+    assert p.disputed_amount == pytest.approx(st["overcharge"], abs=0.01)
