@@ -122,7 +122,7 @@ def find_credit_note(args: FindCreditNoteArgs, ctx: ToolContext) -> Investigatio
         return step
     credited = round(sum(c.amount for c in notes), 2)
     step.evidence = [Evidence(doc_id=c.doc_id, clause=c.credit_note_number, line_id=c.line_id,
-                              text=f"{c.credit_note_number}: credit {c.amount:.2f} on {c.invoice_number} ({c.reason})")
+                              text=f"{c.credit_note_number}: credit {c.amount:.2f} on {c.invoice_number}")
                      for c in notes]
     step.untrusted = [c.reason for c in notes if c.reason]
     if credited + 1.0 >= needed:
