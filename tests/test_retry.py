@@ -76,3 +76,29 @@ def test_unreachable_not_retried():
 
 def test_backoff_schedule():
     assert [backoff_s(i) for i in (1, 2, 3, 4, 5)] == [1, 2, 4, 8, 8]
+
+
+@pytest.mark.parametrize("retry_after, expected", [(-1.0, 0.0), (float("nan"), 1.0), (float("inf"), 1.0),
+                                                   (120.0, 60.0), (2.5, 2.5)])
+def test_retry_after_is_clamped(monkeypatch, retry_after, expected):
+    """A negative / NaN / infinite Retry-After must never reach time.sleep (ValueError) unclamped."""
+    from verdictiq.llm import LLMTransient
+    slept: list[float] = []
+
+    def sleep(s):
+        if not (s >= 0):  # time.sleep raises on negative and NaN
+            raise ValueError("sleep length must be non-negative")
+        slept.append(s)
+    monkeypatch.setattr("verdictiq.llm.time.sleep", sleep)
+    llm = _client("http://127.0.0.1:9")
+    calls = iter([LLMTransient("HTTP 429", "rate_limited", retry_after), None])
+
+    def chat(messages, *, model, json_mode, context):
+        exc = next(calls)
+        if exc is not None:
+            raise exc
+        return json.dumps({"explanation": "ok"}), 10, 5
+    monkeypatch.setattr(llm, "_chat", chat)
+    tracer = Tracer(write=False)
+    assert _call(llm, tracer).explanation == "ok"
+    assert slept == [expected]
