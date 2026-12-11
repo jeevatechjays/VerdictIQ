@@ -110,5 +110,25 @@ hallucinated = 5 (case_01, case_05, q05, q22, h11)
 
 - These are cases where the explanation guard rejected the LLM's wording and the template explanation was used.
 - Every verdict was still correct.
-- The guard is deliberately strict. Loosening it safely is a Week 3 item.
+- The guard is deliberately strict. Three of the five were over-strict rejections of correct text; see "Golden cases from real-model failures" below.
 - The mock run now has no failure categories.
+
+## Golden cases from real-model failures
+
+Source run: real model (`claude` via SubAPI), 51 cases, 2026-12-11, report `evals/reports/sample_subapi_51cases_2026-12-11.json` / `.md`. The five `hallucinated` cases were pulled from their traces (`runs/eval-20261211-*.jsonl`, gitignored, not committed). In each, the guard (`consistent_with_verdict` in `graph.py`) logged "explanation contradicted the verdict" and used the template. Every verdict was correct.
+
+The rejected texts are now fixtures in `tests/fixtures/real_model_failures/`, one JSON per case: case id, verdict, the exact recorded LLM text, date, model, source report and trace, why it was rejected, and the assessment. The trace keeps only the first 400 characters of an LLM reply, so three texts are a recorded prefix (`explanation_complete: false`, `explanation_lost_chars` counts the lost characters of the raw JSON reply).
+
+| Fixture | Verdict | What went wrong | Assessment | What `tests/test_real_model_failures.py` pins |
+|---|---|---|---|---|
+| `case_01.json` | PASS | Correct text said "there is no potential overcharge pending review". The PASS check strips "no overcharge" but not "no potential overcharge", so the word "overcharge" read as a problem. | Guard over-strict. Full text recorded. | Text accepted. Verdict unchanged. Template consistent. "No potential overcharge (pending review)" is now allowed on a PASS only. Any real problem word still fails a PASS. |
+| `q05.json` (q05_boundary_below_1pct) | PASS | Same phrase as case_01. | Guard over-strict. Full text recorded. | Same as case_01. |
+| `q22.json` (q22_vendor_different_entity) | MISMATCH, R7, overcharge 0 | Correct text said "no overcharge amount was identified (overcharge is 0)" and "the only failed check out of 10". The first matched the MISMATCH "no problem" pattern. The second matched the approval phrase "checks out". | Guard over-strict. Two regex false positives. 13 trailing characters were lost; the recorded part is consistent. | Text accepted. "No overcharge" is allowed on a MISMATCH only when the code's overcharge is 0. "No issues / no discrepancy / matches the contract" stay forbidden on every MISMATCH. "Check out of N" is no longer read as "checks out"; "checks out" is still rejected. |
+| `case_05.json` | MISMATCH, R1, 388.36 | Rejected, but the recorded 400 characters pass the guard (before and after this change). The trigger was in the lost last 91 characters. | Unknown: cannot be decided from the trace. | The recorded prefix is accepted. Verdict and overcharge unchanged. Template consistent. |
+| `h11.json` (h11_credit_note_other_line) | MISMATCH, R1, 362.79 | Same as case_05; the trigger was in the lost last 94 characters. | Unknown: cannot be decided from the trace. | Same as case_05. |
+
+Each fixture is also replayed through the full graph (mock investigation, recorded text as the model's explanation). The verdict, failed rules and overcharge must match the real run, and no `fallback_template` event may appear.
+
+No golden case (h12) was added. These failures are explanation wording, not a new input class: PASS (case_01, q05), zero-overcharge vendor MISMATCH (q22) and R1 overcharges (case_05, h11) are already in the set. The count stays 51.
+
+Week 1: the independent QA round (20/25 before fixes, 25/25 after) found rule and code defects, not real-model failures ("The LLM never caused a wrong verdict", DECISIONS.md, 2026-12-04). None of q01–q25 came from a real-model failure. The Week 1 real 40-case run (2026-12-04) traces show the same guard rejection on 11 PASS explanations (case_01–03, case_06, q01, q02, q05, q13, q15, q16, q18), all with the "no potential overcharge pending review" phrase. Those runs predate the failure categoriser, so the 40-case report shows no failures. The case_01 and q05 fixtures cover that pattern.
