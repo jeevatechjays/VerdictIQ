@@ -51,10 +51,12 @@ def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, ca
             state = run_case(case_dir, pack, llm, tracer)
             actual, failed_rules, over, error = state["verdict"], state.get("failed_rules", []), state.get("overcharge", 0.0), None
             source = state.get("explanation_source")
+            rec_kind = state["recommendation"].kind if state.get("recommendation") else None
         except LLMUnavailable:
             raise
         except Exception as exc:  # one broken case must not stop the run
             actual, failed_rules, over, error, source = None, [], 0.0, f"{type(exc).__name__}: {exc}", None
+            rec_kind = None
         ms = (time.perf_counter() - t0) * 1000
         rows.append({
             "case_id": case_dir.name, "suite": case_dir.parent.name, "label": f"{case_dir.parent.name}/{case_dir.name}",
@@ -63,6 +65,9 @@ def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, ca
             "verdict_ok": bool(expected and actual == expected.verdict),
             "rules_ok": bool(expected and sorted(failed_rules) == sorted(expected.failed_rules)),
             "overcharge_ok": bool(expected and abs(over - expected.expected_overcharge) <= 1.0),
+            "recommendation": rec_kind,
+            "recommendation_ok": (rec_kind == expected.expected_recommendation_kind
+                                  if expected and expected.expected_recommendation_kind else None),
             "failed_rules": failed_rules, "expected_failed_rules": expected.failed_rules if expected else [],
             "overcharge": over, "expected_overcharge": expected.expected_overcharge if expected else 0.0,
             "tokens": tracer.tokens, "llm_calls": tracer.llm_calls, "cost_usd": tracer.cost_usd,
@@ -107,6 +112,11 @@ def _suite_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _rec_accuracy(rows: list[dict[str, Any]]) -> float | None:
+    scored = [r for r in rows if r.get("recommendation_ok") is not None]
+    return round(sum(r["recommendation_ok"] for r in scored) / len(scored), 3) if scored else None
+
+
 def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows) or 1
     innocent = [r for r in rows if r["expected"] in {v.value for v in INNOCENT}]
@@ -116,6 +126,7 @@ def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "verdict_accuracy": round(sum(r["verdict_ok"] for r in rows) / n, 3),
         "failed_rules_accuracy": round(sum(r["rules_ok"] for r in rows) / n, 3),
         "overcharge_accuracy": round(sum(r["overcharge_ok"] for r in rows) / n, 3),
+        "recommendation_accuracy": _rec_accuracy(rows),
         "false_alarm_rate": round(sum(r["actual"] == "MISMATCH" for r in innocent) / (len(innocent) or 1), 3),
         "missed_mismatch_rate": round(sum(r["actual"] != "MISMATCH" for r in mismatches) / (len(mismatches) or 1), 3),
         "errors": sum(1 for r in rows if r["error"]),
@@ -152,7 +163,7 @@ def summary_table(s: dict[str, Any]) -> Table:
         if k == "failure_categories":
             t.add_row(k, ", ".join(f"{c}={n}" for c, n in v.items()) or "none")
             continue
-        t.add_row(k, f"{v:.1%}" if k.endswith(("accuracy", "rate")) else str(v))
+        t.add_row(k, f"{v:.1%}" if v is not None and k.endswith(("accuracy", "rate")) else str(v))
     return t
 
 
@@ -164,7 +175,7 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     s = report["summary"]
     lines = [f"# Eval report — {report['pack']} ({report['llm']}, model {report['model']})", "",
              f"Run at {report['timestamp']}. Suite: {report.get('suite', 'all')}.", "", "| metric | value |", "|---|---|"]
-    lines += [f"| {k} | {f'{v:.1%}' if k.endswith(('accuracy', 'rate')) else v} |"
+    lines += [f"| {k} | {f'{v:.1%}' if v is not None and k.endswith(('accuracy', 'rate')) else v} |"
               for k, v in s.items() if k not in ("by_suite", "failure_categories")]
     lines += ["", "## Failure categories", "", "| category | runs |", "|---|---|"]
     lines += [f"| {c} | {s['failure_categories'].get(c, 0)} |" for c in CATEGORIES]

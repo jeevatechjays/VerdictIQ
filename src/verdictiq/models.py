@@ -171,9 +171,15 @@ class Verdict(str, Enum):
     CANNOT_CHECK = "CANNOT_CHECK"
 
 
+RecommendationKind = Literal["ok_to_pay", "hold_payment", "duplicate", "corrected_invoice",
+                             "confirm_contract", "review", "cannot_check"]
+
+
 class Expected(BaseModel):
     """Contents of a case's expected.json."""
     verdict: Verdict
     failed_rules: list[str] = Field(default_factory=list)
     cause: str
     expected_overcharge: float = 0.0
+    expected_recommendation_kind: RecommendationKind | None = None
+    expected_action: Literal["payment_hold"] | None = None
