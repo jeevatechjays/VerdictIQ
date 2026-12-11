@@ -184,4 +184,5 @@ def test_echoed_args_are_capped():
 
     step = InvestigationStep(step=1, rule_id="r", line_id="L1", action="find_amendment",
                              args={"line_id": "x" * 1000}, reason="", outcome="error", observation="e")
-    assert len(json.dumps(compact_steps([step])[0]["args"])) <= 302
+    echoed = compact_steps([step])[0]["args"]
+    assert isinstance(echoed, str) and len(echoed) <= 300
