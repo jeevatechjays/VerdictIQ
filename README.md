@@ -4,7 +4,7 @@
 
 VerdictIQ is an AI decision layer. It sits on top of any document extractor. It takes the extracted facts from agreements (contracts, amendments) and claims (invoices, credit notes) and returns one explained verdict per claim.
 
-This is the Week 1 project of the *Rise Up 2027 — Engineering track* bootcamp (Week 1 Frameworks, Week 2 Harness, Week 3 Evals). Status as of 2026-12-04: Week 1.
+This is the Week 1 project of the *Rise Up 2027 — Engineering track* bootcamp (Week 1 Frameworks, Week 2 Harness, Week 3 Evals). Status as of 2026-12-11: Week 2 (harness).
 
 ---
 
@@ -71,7 +71,7 @@ All data is synthetic. Vendors are fictional (Northwind Freight, Contoso Retail,
 | `case_14` | Invoice overcharges, but a credit note cancels the difference. | `PASS_EXPLAINED` | R1 fails. Investigation finds the credit note. Code confirms the credit covers the gap. |
 | `case_15` | Two amendments with the same effective date and different rates. | `NEEDS_REVIEW` | Precedence cannot pick one. VerdictIQ does not guess. |
 
-The full golden set has 15 cases. See [EVALS.md](EVALS.md).
+The full eval set has 51 cases in 3 suites (golden 15, qa 25, harness 11). See [EVALS.md](EVALS.md).
 
 ---
 
@@ -273,9 +273,118 @@ Known gap (Week 2): the extractor's confidence score has nowhere to go yet, so a
 
 ---
 
+## Harness (Week 2)
+
+Week 2 wraps the Week 1 agent in a harness: declared tools, error handling, budgets, untrusted-text rules, a human-approved action and persisted state. The LLM still never decides a verdict. Every degraded path ends in the same deterministic verdict or in `NEEDS_REVIEW`, never a wrong PASS.
+
+```mermaid
+flowchart TD
+    A[load_facts] --> B[connect] --> C[check_rules] --> D[investigate] --> E[verdict] --> F[report]
+    F -->|MISMATCH, overcharge > 0, actions on| G[propose_hold]
+    F -->|otherwise| Z([END])
+    G --> H{{await_approval ⏸ interrupt}}
+    H -->|approve| I[record_decision: held]
+    H -->|reject| J[record_decision: rejected]
+    I --> Z
+    J --> Z
+
+    D -.-> T[Tool registry: declared Pydantic args, args must target the current line]
+    T -.-> S[Injection scan: untrusted_text fence + detector]
+    D -.-> R[Retry wrapper: timeout, 5xx, dropped, 429; backoff 1/2/4s]
+    R -.-> L[(LLM via SubAPI)]
+    BG[RunBudget: steps, LLM calls, cost, wall time] -.checked before every call and step.-> D
+    BG -.-> F
+    K[(SQLite checkpointer: runs/checkpoints.sqlite)] -.saves state.-> H
+    I --> REG[(Hold register: holds/register.jsonl)]
+    J --> REG
+```
+
+Where each guard sits:
+
+- **Tool registry** (`agent/tools.py`): every tool has a Pydantic `Args` schema. Bad args go back to the model as an error it can act on. A `line_id` for another line is refused.
+- **Retry wrapper** (`llm.py`): wraps every LLM call. It never retries connection refused or other 4xx.
+- **RunBudget** (`harness/budget.py`): one object per run. It is checked before each LLM call and tool step. When a cap is hit, a `budget_stop` event is traced, the code fallback finishes open investigations, and the template explanation is used. The hold is still proposed, because code builds it.
+- **Injection scan** (`harness/injection.py`): credit-note reasons and amendment notes go into prompts only as `{"untrusted_text": ...}`. A detector flags instruction-like text and traces `injection_suspected`. It never changes the verdict.
+- **Checkpointer**: the graph is compiled with a SQLite saver. `thread_id` is the `run_id`.
+- **Hold register**: append-only. Written only after a human approves or rejects.
+
+### Caps
+
+Set these in `.env` or the environment.
+
+| Cap | Env var | Default |
+|---|---|---|
+| Steps per investigation | `VERDICTIQ_MAX_STEPS` | 4 |
+| Steps per run | `VERDICTIQ_MAX_RUN_STEPS` | 12 |
+| LLM calls per run | `VERDICTIQ_MAX_LLM_CALLS` | 12 |
+| Cost per run ($) | `VERDICTIQ_MAX_COST_USD` | 0.10 |
+| Wall time per run (s) | `VERDICTIQ_MAX_RUN_SECONDS` | 300 |
+| Total LLM attempts (retries) | `VERDICTIQ_LLM_MAX_RETRIES` | 3 |
+| Per-call timeout (s) | `VERDICTIQ_LLM_TIMEOUT_S` | 150 |
+
+### Payment hold: approve and reject
+
+On an overcharge `MISMATCH`, the run pauses. Nothing is written until a person decides. The decision can come in a later terminal session. There is no `--auto-approve`.
+
+| Command | What it does |
+|---|---|
+| `verdictiq run --case case_04` | Shows the verdict, the recommendation and the hold proposal. Ends at `AWAITING_APPROVAL`. |
+| `verdictiq run --case case_04 --no-action` | Skips the proposal. The recommendation is still shown. |
+| `verdictiq pending` | Lists paused runs. |
+| `verdictiq approve <run_id> [--by name]` | Resumes the run and appends `held` to the register. |
+| `verdictiq reject <run_id> --reason "..." [--by name]` | Resumes the run and appends `rejected`. |
+| `verdictiq holds` | Prints the register. |
+
+`--by` defaults to `local-user`. A second hold for the same vendor and invoice number is refused.
+
+Example session (ids and amounts are illustrative):
+
+```text
+$ verdictiq run --case case_04
+... MISMATCH, overcharge 623.04 USD
+Recommendation: Hold payment; ask the vendor for a credit note of 623.04 USD.
+AWAITING_APPROVAL · run 20261211-101500-case_04
+
+$ verdictiq pending
+run_id                     invoice    disputed   age
+20261211-101500-case_04    INV-1004   623.04     2m
+
+$ verdictiq approve 20261211-101500-case_04
+HELD · INV-1004 · 623.04 USD · by local-user
+
+$ verdictiq holds
+```
+
+### Fault injection
+
+Use `--fault` (or `VERDICTIQ_FAULTS`) to break a tool or the LLM on purpose. Faults are off unless set.
+
+```bash
+verdictiq run --case case_12 --llm mock --fault "find_amendment=raise"
+verdictiq run --case case_14 --llm mock --fault "find_credit_note=empty"
+verdictiq run --case case_04 --llm mock --fault "apply_tolerance=malformed"
+verdictiq run --case case_04 --llm mock --fault "llm=timeout:1,http500:1"
+```
+
+Each ends in a traced outcome. Check with `verdictiq show-trace`.
+
+### Harness results
+
+51 cases in 3 suites: golden 15, qa 25, harness 11. Real model, 2026-12-11.
+
+| Metric | Real model (SubAPI), 51 cases |
+|---|---|
+| Verdict accuracy | {{REAL_ACCURACY}} |
+| Avg / p95 cost per case | {{AVG_COST}} / {{P95_COST}} |
+| Avg / p95 latency per case | {{AVG_LATENCY}} / {{P95_LATENCY}} |
+
+Details, failure categories and metric definitions are in [EVALS.md](EVALS.md).
+
+---
+
 ## Results
 
-Two suites, 40 cases. `freight` (15) is generated by our seeded generator. `freight_qa` (25) was **written by an independent QA pass** that set every expected verdict before running anything (see `data/cases/freight_qa/README.md`). Run on 2026-12-04, Windows 11, SubAPI -> Claude Code CLI, model `claude` (Sonnet, low effort).
+Week 1 results below: two suites, 40 cases. (Week 2 adds the harness suite, 11 cases, 51 in total; see Harness results above.) `freight` (15) is generated by our seeded generator. `freight_qa` (25) was **written by an independent QA pass** that set every expected verdict before running anything (see `data/cases/freight_qa/README.md`). Run on 2026-12-04, Windows 11, SubAPI -> Claude Code CLI, model `claude` (Sonnet, low effort).
 
 | Metric | Real model (SubAPI), 40 cases | Mock, 40 cases |
 |---|---|---|
@@ -341,15 +450,15 @@ EVALS.md              Eval approach and metrics
 - **One pack.** Only the freight rate card pack exists. The `lookup` template is a stub.
 - **SubAPI constraints.** Chat Completions only. No native tool calling, no sampling parameters (temperature etc. are rejected). We use JSON mode and validate with Pydantic. Each call carries about 0.8k tokens of overhead.
 - **Windows.** SubAPI is documented for macOS/Linux. On 2026-12-04 it ran fine on Windows 11 (Node 26, Claude Code 2.1.336) for the full eval; Codex was not tested.
-- **Small eval set.** 15 cases, no held-out split yet. Numbers will move as the set grows.
-- **No human approval step yet.** VerdictIQ does not send anything. Disputes are a Week 2 item.
+- **Small eval set.** 51 cases, no held-out split yet. Numbers will move as the set grows.
+- **One action only.** VerdictIQ sends nothing. It proposes a payment hold on overcharges, and a person must approve it. There is no release or delete for holds yet.
 - **Cost is an estimate.** Reported cost is API-equivalent, not what we pay.
 
 ---
 
 ## Roadmap
 
-**Week 2 — Harness**
+**Week 2 — Harness (done)**
 
 - Human approval interrupt before any dispute email.
 - Dispute draft generation.

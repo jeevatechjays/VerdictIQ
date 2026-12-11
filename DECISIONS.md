@@ -204,3 +204,137 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 **Re-verification (same day).** A second independent QA pass on a fresh clone confirmed all 10 fixes and found two new issues, both fixed:
 - When the LLM budget ran out, the reported overcharge silently left out the lines that were never investigated. Now, if the model fails for any reason (timeout, bad JSON, budget), the remaining deterministic actions run in a fixed order (amendment, credit note, tolerance), so every line is still checked and counted. Code still decides.
 - The contradiction check was a keyword list, so "Everything checks out" slipped through. It is now structural: a MISMATCH explanation must use mismatch vocabulary and state the exact overcharge, and must not use approval phrases (negated phrases such as "should not be approved" are allowed). If any of this fails, the template explanation is used.
+
+---
+
+## 2026-12-11 — The payment hold replaces the dispute email
+
+**Context.** The Week 1 plan said Week 2 would add a dispute email behind an approval gate. On 2026-12-11 the user chose a different action.
+
+**Decision.** On an overcharge MISMATCH the action is a payment hold record. Code fills every field from the evidence. There is no LLM-written text and no contact data. Other verdicts get a code-written recommendation only.
+
+**Alternatives.** A dispute email (needs vendor contacts, LLM-written text, and an injection path into a sent message).
+
+**Consequences.** Simpler and safer. The action cannot carry injected text. Nothing leaves the machine. Releasing or deleting holds is out of scope this week.
+
+---
+
+## 2026-12-11 — No auto-approve
+
+**Context.** Evals and batch runs would be easier if a flag could approve holds.
+
+**Decision.** There is no `--auto-approve` flag and no code path that writes `held` without a human `approve`. `eval` runs with `--no-action` by default. `eval --with-actions` checks that a proposal exists when expected, and never approves. `--by` defaults to `local-user`, so the OS username is never recorded.
+
+**Alternatives.** A test-only flag. Rejected: a flag that skips approval is the failure we guard against.
+
+**Consequences.** Tests resume through the Python API. A second hold for the same vendor and invoice number is refused.
+
+---
+
+## 2026-12-11 — Tool args must target the current line
+
+**Context.** Week 1 tools took no inputs. Week 2 gives them declared schemas, so the model can now pass a `line_id`.
+
+**Decision.** A tool called with a `line_id` other than the line under investigation returns `invalid_args` with the hint "you are investigating line L1". `find_credit_note` keeps its Week 1 filter and never widens to other lines.
+
+**Alternatives.** Allow any line on the invoice. Rejected: evidence for one line could explain away another.
+
+**Consequences.** A tool can never use another line's evidence. Tests cover the similar-line-ids case (h06).
+
+---
+
+## 2026-12-11 — The fallback completes unrun tools
+
+**Context.** A model can conclude early, hit the step cap on errors, have a tool disabled, loop, or run out of budget. Each could leave a line "unexplained" and cause a false MISMATCH.
+
+**Decision.** In every one of those cases, the deterministic fallback runs each tool not yet run successfully before code decides. A tool failure in the fallback gives `error`, which maps to NEEDS_REVIEW. The fallback costs no LLM calls and is exempt from step caps. Each step is traced as `fallback`.
+
+**Alternatives.** Trust the model's early conclusion. Rejected: it would break the 0% false-alarm gate.
+
+**Consequences.** The verdict is the same as the deterministic one on every degraded path.
+
+---
+
+## 2026-12-11 — Cost cap: $0.10 per run
+
+**Context.** The Week 1 average is about $0.015 per case. The worst case uses 12 LLM calls.
+
+**Decision.** `VERDICTIQ_MAX_COST_USD` defaults to $0.10, about 6 times the average. The check runs before each call: spend so far plus an estimate (average of earlier calls, or $0.01 for the first).
+
+**Alternatives.** A tight cap near the average (would stop normal runs). No cap (Week 1).
+
+**Consequences.** On a stop, no more LLM calls are made, the fallback finishes, and the template explanation is used. The hold is still proposed.
+
+---
+
+## 2026-12-11 — SQLite checkpointer
+
+**Context.** Approval can happen in a later terminal session, so the paused run must be saved.
+
+**Decision.** Compile the graph with `SqliteSaver` (`langgraph-checkpoint-sqlite`) at `runs/checkpoints.sqlite`, with `thread_id = run_id`. The node calls `interrupt(proposal)`. `approve` and `reject` resume it. The file is gitignored.
+
+**Alternatives.** An inline `y/N` prompt (blocks evals, saves nothing). A pending-files queue (the approval sits outside the agent and the trace).
+
+**Consequences.** One new dependency. A resumed run appends to the same trace file, with one `run_end` that sums both sessions.
+
+---
+
+## 2026-12-11 — Amendment note exposed on purpose, fenced as untrusted
+
+**Context.** The bootcamp asks for an injection test through a tool result. In Week 1 the amendment `note` reached no prompt, so there was nothing to test.
+
+**Decision.** `find_amendment` now returns the note. The note and the credit-note reason are wrapped as `{"untrusted_text": ...}` only when put in a prompt. Evidence keeps the raw text so grounding checks still work. A detector traces `injection_suspected` and adds a report warning. It never changes the verdict.
+
+**Alternatives.** Keep the note out of prompts (no real test). Strip suspicious text (hides the signal).
+
+**Consequences.** Cases h01 to h03 inject through real tool results. The verdict matches the clean twin, and the hold proposal carries no injected text.
+
+---
+
+## 2026-12-11 — Credit-note reason kept out of evidence text
+
+**Context.** Review found the raw credit-note reason in `Evidence.text`. Evidence is shown to people as an audit quote. We first ruled to keep it (R2), then reversed after review.
+
+**Decision.** The reason is removed from the evidence text. It stays in the untrusted field only. `HoldProposal` does not copy evidence text.
+
+**Alternatives.** Keep it as an audit quote. Rejected: injected text would reach the CLI and the proposal.
+
+**Consequences.** Tests check that prompts and proposals never carry the reason.
+
+---
+
+## 2026-12-11 — Parallel worktree execution
+
+**Context.** The user needed everything done before 15:00.
+
+**Decision.** Switch from one task at a time to parallel waves in git worktrees, with one combined review per wave. Wave A: retry, recommend, hold models, harness case data. Wave B: tools and budget, prompt and injection, graph actions and CLI.
+
+**Alternatives.** One review per task (slower).
+
+**Consequences.** More findings land per review. Worktrees were created from `main`, so each agent first ran `git reset --hard week-2`.
+
+---
+
+## 2026-12-11 — h10 is keyed PASS
+
+**Context.** Case h10 bills a rate 0.6% over the contract rate. The brief expected PASS_EXPLAINED.
+
+**Decision.** Key h10 as `PASS`. The R1 tolerance already passes it, the same as QA case q05. `rules.md` is the source for keys, and the brief's table was wrong.
+
+**Alternatives.** Change the rule. Rejected.
+
+**Consequences.** None for accuracy. The key follows the rules, not the brief.
+
+---
+
+## 2026-12-11 — Monday's findings
+
+**Context.** Task 1 re-ran the Week 1 baseline and built the failure categoriser (`evals/categorize.py`).
+
+**Findings.**
+- The real-model Week 1 baseline is 40/40 with no failures (`sample_subapi_40cases_2026-12-04.md`).
+- The mock eval showed one `hallucinated` count, from q11 (EUR invoice vs USD contract, NEEDS_REVIEW). This is not a real hallucination. The Week 1 explanation guard rejects even the code's own template for NEEDS_REVIEW and says it "contradicted the verdict".
+
+**Decision.** Do not change the guard this week. It fails safe: the output is the template anyway.
+
+**Consequences.** Known Week 3 fix: stop the guard rejecting the code's own template, or fix the NEEDS_REVIEW wording. Until then, one mock `hallucinated` count on q11 is expected.
