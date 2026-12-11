@@ -12,12 +12,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..harness.budget import BudgetExceeded
 from ..llm import BaseLLM, LLMError
 from ..models import CaseBundle, Contract, InvestigationStep, RuleResult
 from ..trace import Tracer
 from .tools import TOOLS, ToolContext, ToolError, run_tool, tool_menu, validate_call
 
-MAX_STEPS = 4
+MAX_STEPS = 4  # default when no RunBudget is given (RunBudget.max_steps / VERDICTIQ_MAX_STEPS otherwise)
 FALLBACK_ORDER = ("find_amendment", "find_credit_note", "apply_tolerance")
 
 Resolution = Literal["explained", "conflict", "unexplained", "error"]
@@ -78,7 +79,21 @@ class Investigator:
         errors: dict[str, int] = {}
         resolution: Resolution = "unexplained"
         llm_down: str | None = None
-        for n in range(1, MAX_STEPS + 1):
+        budget = self.budget
+        max_steps = budget.max_steps if budget is not None else MAX_STEPS
+        if budget is not None and budget.stopped is not None:
+            llm_down = f"run budget stopped ({budget.stopped})"  # later investigations: fallback only
+            max_steps = 0
+        for n in range(1, max_steps + 1):
+            if budget is not None:
+                try:
+                    budget.check_step()
+                except BudgetExceeded as exc:
+                    if exc.first:
+                        self.tracer.emit("budget_stop", "investigate", exc.cap, error=str(exc), cap=exc.cap,
+                                         value=exc.value, limit=exc.limit)
+                    llm_down = str(exc)
+                    break
             context = {"steps": [s.model_dump() for s in steps], "line_id": result.line_id,
                        "invoice_number": inv.invoice_number}
             try:
@@ -89,6 +104,8 @@ class Investigator:
             except LLMError as exc:
                 llm_down = str(exc)  # timeout, bad JSON, budget: the tools are deterministic, finish without it
                 break
+            if budget is not None:
+                budget.record_step()
             tool, args = decision.tool, decision.args
             if tool == "conclude" and not isinstance(validate_call(tool, args, ctx), ToolError):
                 steps.append(InvestigationStep(step=n, rule_id=result.rule_id, line_id=result.line_id,

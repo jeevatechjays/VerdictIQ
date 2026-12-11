@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from .adapters.facts_json import documents, facts, load_case
 from .agent.investigate import Investigation, Investigator
+from .harness.budget import RunBudget
 from .harness.faults import Faults
 from .llm import BaseLLM, LLMError
 from .models import CaseBundle, Contract, Evidence, RuleResult, Verdict
@@ -338,8 +339,8 @@ def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer):
 def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: Faults | None = None) -> GraphState:
     tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name})
     llm.faults = faults or Faults()  # the Investigator reads tool faults from here; _chat_with_retry the LLM queue
-    if hasattr(llm, "reset_budget"):
-        llm.reset_budget()  # per-invoice cap on LLM calls (VERDICTIQ_MAX_LLM_CALLS)
+    budget = RunBudget.from_settings(llm.settings)  # every per-run cap (steps, LLM calls, cost, wall time)
+    llm.reset_budget(budget)  # the Investigator reads the budget from the LLM, like the faults
     graph = build_graph(pack, llm, tracer)
     try:
         final: GraphState = graph.invoke({"case_id": case_dir.name, "pack_id": pack.pack_id, "case_dir": str(case_dir)})
@@ -351,7 +352,7 @@ def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: F
                 output={"verdict": final["verdict"].value, "failed_rules": final.get("failed_rules", []),
                         "overcharge": final.get("overcharge", 0.0)},
                 latency_ms=tracer.elapsed_ms, total_tokens=tracer.tokens, total_cost_usd=tracer.cost_usd,
-                llm_calls=tracer.llm_calls)
+                llm_calls=tracer.llm_calls, budget=budget.usage())
     return final
 
 
