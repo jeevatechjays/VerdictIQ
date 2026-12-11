@@ -31,6 +31,14 @@ REPORTS_DIR = REPO_ROOT / "evals" / "reports"
 INNOCENT = {Verdict.PASS, Verdict.PASS_EXPLAINED}
 
 
+def _rel(path: Path) -> str:
+    """Repo-relative when inside the repo; absolute when VERDICTIQ_RUNS_DIR points elsewhere."""
+    try:
+        return path.resolve().relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
 def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, cases: list[str] | None = None,
               console: Console | None = None, write_report: bool = True, suite: str = "all",
               with_actions: bool = False) -> dict[str, Any]:
@@ -95,7 +103,7 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
             "categories": categorize(tracer.events),
             "tool_errors": sum(e.kind == "tool_error" for e in tracer.events),
             "retries": sum(e.kind == "retry" for e in tracer.events),
-            "trace": str(tracer.path.relative_to(REPO_ROOT)) if tracer.path else None,
+            "trace": _rel(tracer.path) if tracer.path else None,
         })
         r = rows[-1]
         if action_kw:

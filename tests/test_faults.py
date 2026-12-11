@@ -85,3 +85,20 @@ def test_llm_http500_faults_exhaust_retries_still_deterministic(monkeypatch):
     assert [e.name for e in tracer.events if e.kind == "retry"] == ["http_5xx", "http_5xx"]
     assert state["verdict"] == Verdict.MISMATCH
     assert state["overcharge"] == pytest.approx(623.04, abs=0.01)
+
+
+@pytest.mark.parametrize("mode", ["raise", "empty", "malformed"])
+def test_tool_fault_recommendation_is_fixed_text(mode):
+    """The NEEDS_REVIEW recommendation is code text: no raw ERROR/HINT strings from the tool error."""
+    state, _ = _run("case_12", parse_faults(f"find_amendment={mode}"))
+    assert state["verdict"] == Verdict.NEEDS_REVIEW
+    text = state["recommendation"].text
+    assert "ERROR" not in text and "HINT" not in text and "injected" not in text
+    assert text == "Send to a reviewer: a check could not be completed (see trace)."
+
+
+@pytest.mark.parametrize("mode", ["raise", "empty", "malformed"])
+def test_tool_failure_hint_not_empty(mode):
+    from verdictiq.agent.tools import TOOLS, run_tool
+    err = run_tool(TOOLS["find_amendment"], None, None, fault=mode)  # the fault fires before the tool body
+    assert err.hint.strip()

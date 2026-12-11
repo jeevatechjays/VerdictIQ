@@ -203,15 +203,18 @@ def validate_call(tool: str, args: dict, ctx: ToolContext) -> BaseModel | ToolEr
     return parsed
 
 
+FAILED_HINT = "tool unavailable; do not retry it, try another tool or conclude"
+
+
 def run_tool(spec: ToolSpec, args: BaseModel, ctx: ToolContext, fault: str | None = None) -> InvestigationStep | ToolError:
     try:
         if fault == "raise":
             raise RuntimeError("injected fault")
         out = None if fault == "empty" else ("malformed" if fault == "malformed" else spec.fn(args, ctx))
     except Exception as exc:  # noqa: BLE001 - any tool failure becomes a structured error
-        return ToolError(error_type="tool_failed", message=f"{type(exc).__name__}: {exc}"[:200])
+        return ToolError(error_type="tool_failed", message=f"{type(exc).__name__}: {exc}"[:200], hint=FAILED_HINT)
     if out is None:
-        return ToolError(error_type="empty_result", message="tool returned no data")
+        return ToolError(error_type="empty_result", message="tool returned no data", hint=FAILED_HINT)
     if not isinstance(out, InvestigationStep):
-        return ToolError(error_type="tool_failed", message="tool returned malformed data")
+        return ToolError(error_type="tool_failed", message="tool returned malformed data", hint=FAILED_HINT)
     return out
