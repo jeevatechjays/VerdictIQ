@@ -19,7 +19,8 @@ from .config import RUNS_DIR
 
 MAX_FIELD_CHARS = 400
 
-EventKind = Literal["run_start", "node", "llm_call", "tool_call", "decision", "error", "run_end"]
+EventKind = Literal["run_start", "node", "llm_call", "tool_call", "decision", "error", "run_end",
+                     "tool_error", "retry", "budget_stop"]
 
 
 def truncate(value: Any, limit: int = MAX_FIELD_CHARS) -> Any:

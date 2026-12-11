@@ -17,6 +17,7 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
+from evals.categorize import CATEGORIES, categorize
 from verdictiq.adapters.facts_json import list_cases, load_expected
 from verdictiq.config import REPO_ROOT, get_settings
 from verdictiq.graph import run_case
@@ -66,6 +67,9 @@ def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, ca
             "overcharge": over, "expected_overcharge": expected.expected_overcharge if expected else 0.0,
             "tokens": tracer.tokens, "llm_calls": tracer.llm_calls, "cost_usd": tracer.cost_usd,
             "latency_ms": round(ms, 1), "explanation_source": source, "error": error,
+            "categories": categorize(tracer.events),
+            "tool_errors": sum(e.kind == "tool_error" for e in tracer.events),
+            "retries": sum(e.kind == "retry" for e in tracer.events),
             "trace": str(tracer.path.relative_to(REPO_ROOT)) if tracer.path else None,
         })
         r = rows[-1]
@@ -120,6 +124,9 @@ def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_tokens": round(statistics.mean(r["tokens"] for r in rows), 1) if rows else 0,
         "total_llm_calls": sum(r["llm_calls"] for r in rows),
         "total_cost_usd_estimate": round(sum(r["cost_usd"] for r in rows), 4),
+        "avg_cost_usd": round(statistics.mean(r["cost_usd"] for r in rows), 6) if rows else 0,
+        "p95_cost_usd": round(sorted(r["cost_usd"] for r in rows)[int(0.95 * (len(rows) - 1))], 6) if rows else 0,
+        "failure_categories": {c: n for c in CATEGORIES if (n := sum(c in r.get("categories", []) for r in rows))},
     }
 
 
@@ -142,6 +149,9 @@ def summary_table(s: dict[str, Any]) -> Table:
                 t.add_row(f"{name}: verdict_accuracy", f"{m['verdict_accuracy']:.1%} of {m['cases']} "
                           f"({m['expected_mismatch']} expected MISMATCH, {m['expected_innocent']} innocent)")
             continue
+        if k == "failure_categories":
+            t.add_row(k, ", ".join(f"{c}={n}" for c, n in v.items()) or "none")
+            continue
         t.add_row(k, f"{v:.1%}" if k.endswith(("accuracy", "rate")) else str(v))
     return t
 
@@ -155,7 +165,9 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     lines = [f"# Eval report — {report['pack']} ({report['llm']}, model {report['model']})", "",
              f"Run at {report['timestamp']}. Suite: {report.get('suite', 'all')}.", "", "| metric | value |", "|---|---|"]
     lines += [f"| {k} | {f'{v:.1%}' if k.endswith(('accuracy', 'rate')) else v} |"
-              for k, v in s.items() if k != "by_suite"]
+              for k, v in s.items() if k not in ("by_suite", "failure_categories")]
+    lines += ["", "## Failure categories", "", "| category | runs |", "|---|---|"]
+    lines += [f"| {c} | {s['failure_categories'].get(c, 0)} |" for c in CATEGORIES]
     lines += ["", "## Per suite", "", "| suite | cases | verdict accuracy | failed-rules accuracy | "
               "overcharge accuracy | expected MISMATCH | expected innocent | errors |", "|---|---|---|---|---|---|---|---|"]
     lines += [f"| {name} | {m['cases']} | {m['verdict_accuracy']:.1%} | {m['failed_rules_accuracy']:.1%} | "
