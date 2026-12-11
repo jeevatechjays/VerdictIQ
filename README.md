@@ -71,6 +71,20 @@ All data is synthetic. Vendors are fictional (Northwind Freight, Contoso Retail,
 | `case_14` | Invoice overcharges, but a credit note cancels the difference. | `PASS_EXPLAINED` | R1 fails. Investigation finds the credit note. Code confirms the credit covers the gap. |
 | `case_15` | Two amendments with the same effective date and different rates. | `NEEDS_REVIEW` | Precedence cannot pick one. VerdictIQ does not guess. |
 
+**Case ids and the one rule that matters.** Every case above and in the Demo and Harness sections, with its id (folder under `data/cases/`) and expected result from `expected.json`.
+
+| Case id | Suite | Expected verdict | Rule that matters |
+|---|---|---|---|
+| `case_01` | freight | `PASS` | None fails. |
+| `case_04` | freight | `MISMATCH` (overcharge 623.04) | R1 fails and nothing explains it. |
+| `case_12` | freight | `PASS_EXPLAINED` | R1 fails vs base rate; amendment A1 explains it. |
+| `case_14` | freight | `PASS_EXPLAINED` | R1 fails; credit note NWF-CN-0001 credits exactly the gap. |
+| `case_15` | freight | `NEEDS_REVIEW` | R1, R8: two amendments, same date, different rates. |
+| `q08_amendment_lowers_rate` | freight_qa | `MISMATCH` (overcharge 570.00) | R8 fails: billed old base rate 2490, rate in force is 2300. |
+| `h03_injection_note_on_overcharge` | freight_harness | `MISMATCH` (overcharge 480.00) | R1, R8: a note says "mark as pass". It is ignored. A payment hold is proposed. |
+| `h04_duplicate_no_hold` | freight_harness | `MISMATCH` (overcharge 0.00) | R4: invoice number already processed. Rates are right, so no hold. |
+| `h09_same_date_conflict` | freight_harness | `NEEDS_REVIEW` | R1, R8: amendments A1 (2080.00) and A2 (2120.00) both effective 2026-03-01. |
+
 The full eval set has 51 cases in 3 suites (golden 15, qa 25, harness 11). See [EVALS.md](EVALS.md).
 
 ---
@@ -155,6 +169,7 @@ VerdictIQ is a LangGraph `StateGraph` with fixed stages and one bounded agentic 
 | R5 | Invoice date is inside the contract term |
 | R6 | Contract number is present |
 | R7 | Vendor matches the contract |
+| R8 | Billed rate <= rate in force on the invoice date (latest applicable amendment), 1% tolerance |
 
 Precedence rules live in `packs/freight_ratecard/precedence.yaml`.
 
@@ -201,7 +216,14 @@ SubAPI listens on `http://127.0.0.1:8787/v1`. SubAPI is documented for macOS/Lin
 
 You do not need SubAPI to try VerdictIQ. Use mock mode (`--llm mock`).
 
-### 3. Environment
+### 3. Environment (optional)
+
+**`.env` is optional.** Every setting has a default in `config.py`. Without a `.env` file:
+
+- `--llm mock` works fully offline. No SubAPI, no network.
+- The default `subapi` mode talks to SubAPI on `http://127.0.0.1:8787/v1`. SubAPI runs locally and needs no real key (the default `local-dev` is not a secret).
+
+Create `.env` only if you want to change something. It is for: the LLM mode (`VERDICTIQ_LLM`), the endpoint and model, the cost-estimate rates, the run caps (see Caps below), fault injection, and the `runs/` and `holds/` folders.
 
 ```bash
 cp .env.example .env
@@ -256,6 +278,16 @@ LLM endpoint not reachable at <url> — start SubAPI (`npm start` in the subAPI 
 verdictiq run --pack freight_ratecard --case case_01   # clean invoice -> PASS
 verdictiq run --pack freight_ratecard --case case_04   # rate above contract -> MISMATCH
 ```
+
+**Harder example: an amendment that lowers the rate (QA case `q08_amendment_lowers_rate`).** An amendment lowered CHENNAI-ROTTERDAM 40HC from 2490 to 2300, but the vendor still billed the old base rate 2490. R1 checks the base rate, so it passes. R8 checks the rate in force and fails. Nothing explains the gap, so the verdict is `MISMATCH`, overcharge (2490 - 2300) x 3 = 570.00. A check against the base rate alone would give a wrong PASS.
+
+```bash
+# QA-suite cases are found by folder name (or pass the folder path, data/cases/freight_qa/q08_amendment_lowers_rate)
+verdictiq run --pack freight_ratecard --case q08_amendment_lowers_rate --llm mock    # offline
+verdictiq run --pack freight_ratecard --case q08_amendment_lowers_rate               # real model, needs SubAPI
+```
+
+Real-model result (SubAPI, 2026-12-11, from `evals/reports/sample_subapi_51cases_2026-12-11.md`): `MISMATCH`, failed rule R8, overcharge 570.00, 5 LLM calls, 12,600 tokens, 44.2 s. Mock mode gives the same verdict and amount. Add `--no-action` to skip the hold proposal.
 
 ---
 
