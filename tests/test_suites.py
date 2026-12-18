@@ -48,3 +48,35 @@ def test_qa_cases_marked_independent(case_dir):
     raw = json.loads((case_dir / "expected.json").read_text(encoding="utf-8"))
     assert raw["source"] == "independent_qa"
     assert not any(case_dir.glob("out*")), "QA suite holds inputs + expected.json only"
+
+
+# --- held-out suite (run once at the end; never part of "all"/"dev") ---------------------------------
+
+def test_heldout_suite_is_separate_from_dev():
+    heldout = list_cases(PACK, "heldout")
+    dev, all_ = list_cases(PACK, "dev"), list_cases(PACK, "all")
+    assert len(heldout) == 12
+    assert {p.parent.name for p in heldout} == {"freight_heldout"}
+    assert [p.name[:4] for p in heldout] == [f"x{i:02d}_" for i in range(1, 13)]
+    assert dev == all_ and len(dev) == 51
+    assert not set(heldout) & set(dev)
+    assert not any(p.parent.name == "freight_heldout" for p in all_)
+    assert not {p.name for p in heldout} & {p.name for p in dev}
+
+
+@pytest.mark.parametrize("case_dir", list_cases(PACK, "heldout"), ids=lambda p: p.name)
+def test_heldout_case_loads_with_valid_expected(case_dir):
+    bundle = load_case(case_dir)
+    assert bundle.invoice.lines
+    expected = load_expected(case_dir)
+    assert expected is not None
+    assert isinstance(expected.verdict, Verdict)
+    assert expected.cause.strip()
+    assert expected.expected_recommendation_kind is not None
+    assert all(r.startswith("R") for r in expected.failed_rules)
+    if expected.verdict != Verdict.MISMATCH:
+        assert expected.expected_overcharge == 0.0
+    if expected.verdict == Verdict.PASS:
+        assert expected.failed_rules == []
+    assert (expected.expected_action == "payment_hold") == (expected.expected_overcharge > 0)
+    assert json.loads((case_dir / "expected.json").read_text(encoding="utf-8"))["source"] == "heldout"

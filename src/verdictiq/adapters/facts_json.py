@@ -44,15 +44,19 @@ PACK_CASE_DIRS: dict[str, Path] = {
 }
 
 # Case suites per pack, in listing order. "golden" = the seeded synthetic set; "qa" = the independent
-# QA suite (hand-written, expectations set before running). "all" = every suite, golden first.
+# QA suite (hand-written, expectations set before running); "harness" = the harness cases.
+# "dev" (alias "all") = golden + qa + harness, the set the agent is tuned on. "heldout" = the held-out
+# set, run only once at the end; it is NOT part of "all"/"dev" so tuning runs can never touch it.
 PACK_SUITES: dict[str, dict[str, Path]] = {
     "freight_ratecard": {
         "golden": REPO_ROOT / "data" / "cases" / "freight",
         "qa": REPO_ROOT / "data" / "cases" / "freight_qa",
         "harness": REPO_ROOT / "data" / "cases" / "freight_harness",
+        "heldout": REPO_ROOT / "data" / "cases" / "freight_heldout",
     },
 }
-SUITES = ("golden", "qa", "harness", "all")
+HELDOUT_SUITES = ("heldout",)
+SUITES = ("golden", "qa", "harness", "dev", "heldout", "all")
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -212,15 +216,16 @@ def _case_dirs(base: Path) -> list[Path]:
 def list_cases(pack_id: str, suite: str = "all") -> list[Path]:
     """Sorted case folders for a pack (folders containing invoice.json).
 
-    ``suite``: "golden" (data/cases/freight), "qa" (data/cases/freight_qa) or "all" (golden first,
-    then qa). Unknown suite -> ValueError; unknown pack -> CaseLoadError.
+    ``suite``: "golden" (data/cases/freight), "qa" (data/cases/freight_qa), "harness", "heldout"
+    (data/cases/freight_heldout, run once at the end), or "dev" / "all" (golden, qa, harness in that
+    order; both exclude heldout). Unknown suite -> ValueError; unknown pack -> CaseLoadError.
     """
     if suite not in SUITES:
         raise ValueError(f"unknown suite '{suite}' (known: {', '.join(SUITES)})")
     if pack_id not in PACK_CASE_DIRS:
         raise CaseLoadError(f"unknown pack '{pack_id}' (known: {sorted(PACK_CASE_DIRS)})")
     suites = PACK_SUITES.get(pack_id, {"golden": PACK_CASE_DIRS[pack_id]})
-    names = list(suites) if suite == "all" else [suite]
+    names = [n for n in suites if n not in HELDOUT_SUITES] if suite in ("all", "dev") else [suite]
     out: list[Path] = []
     for name in names:
         if name in suites:

@@ -42,7 +42,7 @@ app = typer.Typer(add_completion=False, help="Extraction reads your documents. V
                   pretty_exceptions_enable=False)
 console = Console()
 LLM_MODES = ("subapi", "mock")
-SUITES = ("golden", "qa", "harness", "all")
+SUITES = ("golden", "qa", "harness", "dev", "heldout", "all")
 
 LLM_OPT = typer.Option(None, "--llm", help="subapi (default, real model via SubAPI) or mock (deterministic, offline)")
 VERDICT_STYLE = {Verdict.PASS: "green", Verdict.PASS_EXPLAINED: "green", Verdict.MISMATCH: "red",
@@ -229,13 +229,13 @@ def run(pack: str = typer.Option("freight_ratecard", "--pack"), case: str = type
 @app.command("eval")
 def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Optional[str] = LLM_OPT,
              case: Optional[list[str]] = typer.Option(None, "--case", help="limit to these case ids"),
-             suite: str = typer.Option("all", "--suite", help="golden, qa, harness or all"),
+             suite: str = typer.Option("all", "--suite", help="golden, qa, harness, dev (= all: the tuning set) or heldout (run once, at the end)"),
              with_actions: bool = typer.Option(False, "--with-actions",
                                                help="also score payment-hold proposals (never approves)")) -> None:
     """Run all cases, compare with expected.json, print metrics and write evals/reports/."""
     from evals.run_evals import run_evals
     if suite not in SUITES:
-        _die(f"Unknown --suite '{suite}' (use golden, qa, harness or all)")
+        _die(f"Unknown --suite '{suite}' (use golden, qa, harness, dev, heldout or all)")
     _check_pack(pack)
     _check_llm_mode(llm)
     try:
