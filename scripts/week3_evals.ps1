@@ -9,7 +9,7 @@ $py = Join-Path $repo ".venv\Scripts\python.exe"
 $vq = Join-Path $repo ".venv\Scripts\verdictiq.exe"
 
 try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8787/health -TimeoutSec 5 | Out-Null }
-catch { Write-Host "SubAPI is not running. Start it first: cd C:\Users\jeeva\subAPI ; npm start" -ForegroundColor Red; exit 1 }
+catch { Write-Host "SubAPI is not running. Start it first: start SubAPI (npm start in its folder)" -ForegroundColor Red; exit 1 }
 
 function Step($n, $text) { Write-Host "`n=== [$n/4] $text  ($(Get-Date -Format HH:mm))" -ForegroundColor Cyan }
 
