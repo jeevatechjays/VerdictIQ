@@ -454,3 +454,23 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 - `no_investigate` breaks 8 cases: all 5 PASS_EXPLAINED become MISMATCH, the 2 conflict cases (NEEDS_REVIEW) become MISMATCH, and q25 (CANNOT_CHECK) becomes MISMATCH. `no_amendment_tool` breaks the 6 that depend on an amendment. The credit-note cases (case_14, h02) still pass, as they should.
 - `small_model` scores the same as the baseline on mock. This is expected: the mock ignores the model id, so the mode is recorded but cannot change anything offline. Measuring the effect of a smaller model needs a real-model run (SubAPI was down on 2026-12-18).
 - No mode raises the missed-mismatch rate. The suite detects these weakenings through false alarms only. Weakening the rules themselves is a different test.
+
+---
+
+## 2026-12-18 — LLM judge rubric v1 → v2 (Week 3)
+
+**Context.** The first real judge run (rubric v1, 51 baseline explanations, `evals/reports/judge_v1_20261218-103650-*.json`) failed `faithful` on 47 of 51. The reasons were all of one kind: "the claim that 13 checks were run is not in the case facts", "the 1% tolerance does not appear in the case facts". The judge gets the documents (`facts_summary`), but those facts come from the rule engine. The amounts, rates and lines in the same explanations were correct.
+
+**Decision.** Rubric v2 adds one paragraph to `faithful`: statements about the automated checks themselves (number of checks, rule ids, the tolerance, "no warnings") are accepted unless they contradict the case facts. Faithfulness is judged on amounts, rates, quantities, dates, lines and documents. Nothing else changes. v1 stays in `evals/judge.py` (`RUBRICS`), and `run_judge --rubric v1|v2` picks one, so both can be scored against the same human labels.
+
+**Evidence (same 51 explanations, real judge).**
+
+| criterion | v1 | v2 |
+|---|---|---|
+| faithful | 7.8% | 92.2% |
+| right_reason | 74.5% | 76.5% |
+| actionable | 27.5% | 31.4% |
+| clear | 86.3% | 88.2% |
+| all four | 3.9% | 21.6% |
+
+**Consequences.** `actionable` stays low under both rubrics: the explanation does not say what to do next (the next step lives only in the separate recommendation). That is a real agent weakness, not a judge artefact, and it is Fix 2 in EVALS.md. Agreement with the human labels decides which rubric is used for the final numbers.
