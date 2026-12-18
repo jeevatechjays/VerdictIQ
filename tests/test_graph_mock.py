@@ -30,13 +30,8 @@ def test_fifteen_cases_exist():
 
 
 @pytest.mark.parametrize("case_dir", CASES, ids=[c.name for c in CASES])
-def test_case_matches_expected(case_dir):
-    state, _ = _run(case_dir)
-    exp = load_expected(case_dir)
-    assert state["verdict"] == exp.verdict
-    assert sorted(state["failed_rules"]) == sorted(exp.failed_rules)
-    assert state["overcharge"] == pytest.approx(exp.expected_overcharge, abs=1.0)
-    assert state["explanation"]
+def test_case_matches_expected(case_dir, check_case_matches_expected):
+    check_case_matches_expected(case_dir)
 
 
 def test_trace_written_with_all_nodes(tmp_path):

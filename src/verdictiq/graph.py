@@ -23,6 +23,7 @@ from .adapters.facts_json import documents, facts, load_case
 from .agent.investigate import Investigation, Investigator
 from .harness.budget import RunBudget
 from .harness.faults import Faults
+from .harness.weaken import check_weaken, disabled_tools, weak_model
 from .llm import BaseLLM, LLMError
 from .models import CaseBundle, Contract, Evidence, RuleResult, Verdict
 from .recommend import Recommendation, recommend
@@ -114,11 +115,15 @@ def make_check_rules(pack: Pack) -> Callable[[GraphState], dict]:
     return check_rules
 
 
-def make_investigate(pack: Pack, llm: BaseLLM, tracer: Tracer) -> Callable[[GraphState], dict]:
+def make_investigate(pack: Pack, llm: BaseLLM, tracer: Tracer, weaken: str | None = None) -> Callable[[GraphState], dict]:
     tol = next((float(r.params.get("tolerance_pct", 1.0)) for r in pack.rules if r.template == "compare"), 1.0)
 
     def investigate(state: GraphState) -> dict:
-        inv = Investigator(state["bundle"], state["contract"], tol, llm, tracer)
+        if weaken == "no_investigate":  # eval-only weakened agent: no tools, no model, no code fallback
+            tracer.emit("decision", "investigate", "weakened_skip",
+                        output="weaken=no_investigate: investigation and fallback skipped")
+            return {"investigations": []}
+        inv = Investigator(state["bundle"], state["contract"], tol, llm, tracer, removed_tools=disabled_tools(weaken))
         todo = [r for r in failed(state["rule_results"]) if r.investigable]
         # One investigation per invoice line: R1 (base) and R8 (rate in force) failing on the same line ask the
         # same question. Prefer R8 when it failed (it already applies precedence).
@@ -374,12 +379,12 @@ def make_record_decision(tracer: Tracer, register: Register) -> Callable[[GraphS
 
 # --- graph ---------------------------------------------------------------------------
 def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer, *, actions: bool = False, checkpointer=None,
-                register: Register | None = None):
+                register: Register | None = None, weaken: str | None = None):
     g = StateGraph(GraphState)
     g.add_node("load_facts", _node(tracer, "load_facts", load_facts))
     g.add_node("connect", _node(tracer, "connect", connect))
     g.add_node("check_rules", _node(tracer, "check_rules", make_check_rules(pack)))
-    g.add_node("investigate", _node(tracer, "investigate", make_investigate(pack, llm, tracer)))
+    g.add_node("investigate", _node(tracer, "investigate", make_investigate(pack, llm, tracer, weaken)))
     g.add_node("verdict", _node(tracer, "verdict", verdict))
     g.add_node("report", _node(tracer, "report", make_report(llm, tracer)))
 
@@ -407,12 +412,22 @@ def build_graph(pack: Pack, llm: BaseLLM, tracer: Tracer, *, actions: bool = Fal
 
 
 def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: Faults | None = None, *,
-             actions: bool = False, checkpointer=None, register: Register | None = None) -> GraphState:
-    tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name})
+             actions: bool = False, checkpointer=None, register: Register | None = None,
+             weaken: str | None = None) -> GraphState:
+    """weaken: eval-only degraded agent (harness/weaken.py); None (the default) is the normal agent."""
+    weaken = check_weaken(weaken)
+    tracer.emit("run_start", "graph", case_dir.name, input={"case": case_dir.name, "pack": pack.pack_id, "llm": llm.name},
+                **({"weaken": weaken} if weaken else {}))
+    # small_model: every LLM call of this run uses the weak model id (the mock ignores model ids, but it is traced)
+    llm.model_override = weak_model() if weaken == "small_model" else None
+    if weaken:
+        tracer.emit("weaken", "graph", weaken, output=f"WEAKENED AGENT ({weaken}) - eval-only, not a normal run",
+                    disabled_tools=sorted(disabled_tools(weaken)), model=llm.model_override)
     llm.faults = faults or Faults()  # the Investigator reads tool faults from here; _chat_with_retry the LLM queue
     budget = RunBudget.from_settings(llm.settings)  # every per-run cap (steps, LLM calls, cost, wall time)
     llm.reset_budget(budget)  # the Investigator reads the budget from the LLM, like the faults
-    graph = build_graph(pack, llm, tracer, actions=actions, checkpointer=checkpointer, register=register)
+    graph = build_graph(pack, llm, tracer, actions=actions, checkpointer=checkpointer, register=register,
+                        weaken=weaken)
     config = {"configurable": {"thread_id": tracer.run_id}}
     try:
         final: GraphState = graph.invoke({"case_id": case_dir.name, "pack_id": pack.pack_id, "case_dir": str(case_dir),
@@ -420,7 +435,11 @@ def run_case(case_dir: Path, pack: Pack, llm: BaseLLM, tracer: Tracer, faults: F
     except Exception as exc:
         tracer.emit("error", "graph", type(exc).__name__, error=str(exc)[:300])
         raise
+    finally:
+        llm.model_override = None  # never leak the weak model into the next run on a reused client
     final["tokens"], final["cost_usd"] = tracer.tokens, tracer.cost_usd
+    if weaken:
+        final["weaken"] = weaken
     if final.pop("__interrupt__", None):
         final["action_status"] = "awaiting_approval"
         tracer.emit("run_paused", "graph", final["verdict"].value, output=_end_output(final),
@@ -525,6 +544,7 @@ def resume_case(run_id: str, decision: Literal["approve", "reject"], *, by: str 
     tracer.emit("run_resumed", "graph", run_id)
     tracer.emit("approval", "await_approval", "granted" if decision == "approve" else "rejected", by=by, reason=reason)
     llm.faults = Faults()
+    llm.model_override = None  # a resumed run is never weakened
     budget = RunBudget.from_settings(llm.settings)  # the resumed session gets its own caps (no model call is expected)
     llm.reset_budget(budget)
     graph = build_graph(load_pack_by_id(values["pack_id"]), llm, tracer, actions=True, checkpointer=checkpointer,

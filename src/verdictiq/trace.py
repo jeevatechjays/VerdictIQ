@@ -21,7 +21,7 @@ MAX_FIELD_CHARS = 400
 
 EventKind = Literal["run_start", "node", "llm_call", "tool_call", "decision", "error", "run_end",
                      "tool_error", "retry", "budget_stop", "guard",
-                     "run_paused", "run_resumed", "approval", "action"]
+                     "run_paused", "run_resumed", "approval", "action", "weaken"]
 
 
 def truncate(value: Any, limit: int = MAX_FIELD_CHARS) -> Any:
@@ -126,7 +126,7 @@ _KIND_STYLE = {
     "run_start": "bold cyan", "node": "cyan", "llm_call": "magenta", "tool_call": "yellow",
     "decision": "green", "error": "bold red", "run_end": "bold cyan",
     "tool_error": "red", "retry": "yellow", "budget_stop": "red", "guard": "magenta",
-    "approval": "bold", "action": "bold", "run_paused": "dim", "run_resumed": "dim",
+    "approval": "bold", "action": "bold", "run_paused": "dim", "run_resumed": "dim", "weaken": "bold red",
 }
 
 
@@ -192,3 +192,51 @@ def trace_table(events: list[TraceEvent]) -> Table:
                       style=_KIND_STYLE.get(e.kind) if e.kind not in ("node", "run_start", "run_end", "llm_call",
                                                                        "tool_call", "decision") else None)
     return table
+
+
+# --- per-node cost / latency -------------------------------------------------------
+NODE_COST_KEYS = ("calls", "llm_calls", "tool_calls", "tokens", "cost_usd", "ms")
+
+
+def node_costs(events: list[TraceEvent]) -> list[dict[str, Any]]:
+    """Aggregate one trace into per-node rows: node, calls (node executions), llm_calls, tool_calls, tokens,
+    cost_usd (sum of the node's LLM calls) and ms (sum of the node's wall time; it includes its LLM calls).
+    Graph-level events (run_start / run_end / weaken) are left out. Rows follow first-seen node order."""
+    rows: dict[str, dict[str, Any]] = {}
+    for e in events:
+        if e.node == "graph":
+            continue
+        r = rows.setdefault(e.node, {"node": e.node, **{k: 0 for k in NODE_COST_KEYS}})
+        if e.kind == "node":
+            r["calls"] += 1
+            r["ms"] += e.latency_ms
+        elif e.kind == "llm_call":
+            r["llm_calls"] += 1
+        elif e.kind == "tool_call":
+            r["tool_calls"] += 1
+        r["tokens"] += e.tokens_in + e.tokens_out
+        r["cost_usd"] += e.cost_usd
+    for r in rows.values():
+        r["cost_usd"], r["ms"] = round(r["cost_usd"], 6), round(r["ms"], 1)
+    return list(rows.values())
+
+
+def sum_node_costs(per_case: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Sum `node_costs` rows across cases (e.g. a whole eval run), keeping first-seen node order."""
+    total: dict[str, dict[str, Any]] = {}
+    for rows in per_case:
+        for r in rows:
+            t = total.setdefault(r["node"], {"node": r["node"], **{k: 0 for k in NODE_COST_KEYS}})
+            for k in NODE_COST_KEYS:
+                t[k] += r.get(k, 0)
+    for t in total.values():
+        t["cost_usd"], t["ms"] = round(t["cost_usd"], 6), round(t["ms"], 1)
+    return list(total.values())
+
+
+def node_cost_markdown(rows: list[dict[str, Any]]) -> list[str]:
+    """Markdown table lines for `node_costs` / `sum_node_costs` rows."""
+    out = ["| node | calls | LLM calls | tool calls | tokens | cost $ | ms |", "|---|---|---|---|---|---|---|"]
+    out += [f"| {r['node']} | {r['calls']} | {r['llm_calls']} | {r['tool_calls']} | {r['tokens']} | "
+            f"{r['cost_usd']:.4f} | {r['ms']:.0f} |" for r in rows]
+    return out

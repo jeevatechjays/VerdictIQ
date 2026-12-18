@@ -1,6 +1,6 @@
 """Fault injection for manual and automated failure tests (VERDICTIQ_FAULTS / `run --fault`).
 
-Grammar: ``item (";" item)*`` where an item is ``tool=mode`` (mode: raise | empty | malformed) or
+Grammar: ``item (";" item)*`` where an item is ``tool=mode`` (mode: raise | empty | malformed | badtype) or
 ``llm=kind:count("," kind:count)*`` (kind: timeout | http500). A typo is a ValueError, never silently ignored.
 """
 from __future__ import annotations
@@ -8,8 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-ToolFault = Literal["raise", "empty", "malformed"]
-TOOL_MODES = ("raise", "empty", "malformed")
+# badtype: the tool returns a wrong-typed payload (a dict claiming "explained", with a list where a string is
+# expected and a string where a number is expected) instead of an InvestigationStep.
+ToolFault = Literal["raise", "empty", "malformed", "badtype"]
+TOOL_MODES = ("raise", "empty", "malformed", "badtype")
 LLM_KINDS = ("timeout", "http500")
 FAULTABLE_TOOLS = ("find_amendment", "find_credit_note", "apply_tolerance")
 
