@@ -238,6 +238,9 @@ _NO_PROBLEM = re.compile(r"\bno (overcharges?|overbilling|discrepanc\w*|mismatch
 _NO_OVERCHARGE = re.compile(r"\bno (overcharges?|overbilling)\b", re.I)
 # "no potential overcharge pending review" restates a PASS's zero potential overcharge (case_01, q05).
 _NO_POTENTIAL = re.compile(r"\bno potential overcharges?( pending review)?\b", re.I)
+# "The overcharge is 0.0" states a PASS's zero overcharge (Week 3 real baseline: case_02, q01, q15).
+_ZERO_OVERCHARGE = re.compile(r"\b(the )?(overcharges?|overbilling)( amount)?( to pay)? (is|was|of|=|equals?) "
+                              r"(0|0\.0+|zero)\b(?![.,]?\d)", re.I)
 _NEGATED = re.compile(r"\b(not|never|cannot|can't|isn't|aren't|wasn't|shouldn't|should not|could not|"
                       r"must not|is not|are not)\b(\s+\w+){0,3}?\s+(compliant|approved?|paid|correctly billed|"
                       r"valid invoice|match(es)? the contract|fully (matches|consistent))\b", re.I)
@@ -272,7 +275,7 @@ def consistent_with_verdict(text: str, v: Verdict, overcharge: float = 0.0) -> b
         if _NO_PROBLEM.search(problem_text):
             return False
     if v == Verdict.PASS:  # "no overcharge" / "no potential overcharge pending review" are fine on a PASS
-        return not _NEGATIVE.search(_NO_PROBLEM.sub(" ", _NO_POTENTIAL.sub(" ", text)))
+        return not _NEGATIVE.search(_NO_PROBLEM.sub(" ", _NO_POTENTIAL.sub(" ", _ZERO_OVERCHARGE.sub(" ", text))))
     return True
 
 

@@ -127,3 +127,26 @@ def test_check_out_of_n_is_not_read_as_approval():
     text = "Vendor mismatch: this was the only failed check out of 10."
     assert consistent_with_verdict(text, Verdict.MISMATCH, 0.0)
     assert not consistent_with_verdict("Vendor mismatch, but the invoice checks out.", Verdict.MISMATCH, 0.0)
+
+
+# Week 3 real baseline (2026-12-18, run 1): three correct PASS texts rejected for "The overcharge is 0.0".
+WEEK3_PASS_TEXTS = [
+    "Invoice NWF-INV-5033 passed compliance against contract NWF-2026-001. All 13 checks were run and none failed, so no checks were flagged. The overcharge is 0.0 and there is no potential overcharge pending review, and no warnings were raised.",
+    "Invoice NWF-INV-8801 passed compliance against contract NWF-2026-001. All 10 checks were run and none failed, so no checks were flagged. The overcharge is 0.0 and there is no potential overcharge pending review.",
+    "Invoice NWF-INV-8801 passes compliance against contract NWF-2026-001. All 16 checks were run and none failed, so no checks were flagged. The overcharge is 0.0 and there is no potential overcharge pending review. No warnings were raised.",
+]
+
+
+@pytest.mark.parametrize("text", WEEK3_PASS_TEXTS)
+def test_week3_zero_overcharge_on_pass_is_accepted(text):
+    from verdictiq.graph import consistent_with_verdict
+    from verdictiq.models import Verdict
+    assert consistent_with_verdict(text, Verdict.PASS)
+
+
+@pytest.mark.parametrize("text", ["The overcharge is 0.50 on line L1.", "The overcharge is 120.00.",
+                                  "The overcharge of 0 was waived but line L2 is above the contract rate."])
+def test_week3_real_overcharge_on_pass_still_rejected(text):
+    from verdictiq.graph import consistent_with_verdict
+    from verdictiq.models import Verdict
+    assert not consistent_with_verdict(text, Verdict.PASS)
