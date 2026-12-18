@@ -78,12 +78,14 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
             state = run_case(case_dir, pack, llm, tracer, **(action_kw or {}))
             actual, failed_rules, over, error = state["verdict"], state.get("failed_rules", []), state.get("overcharge", 0.0), None
             source = state.get("explanation_source")
+            explanation = state.get("explanation", "")
             rec_kind = state["recommendation"].kind if state.get("recommendation") else None
             proposed = state.get("hold_proposal") is not None
         except LLMUnavailable:
             raise
         except Exception as exc:  # one broken case must not stop the run
             actual, failed_rules, over, error, source = None, [], 0.0, f"{type(exc).__name__}: {exc}", None
+            explanation = ""
             rec_kind, proposed = None, None
         ms = (time.perf_counter() - t0) * 1000
         rows.append({
@@ -99,7 +101,7 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
             "failed_rules": failed_rules, "expected_failed_rules": expected.failed_rules if expected else [],
             "overcharge": over, "expected_overcharge": expected.expected_overcharge if expected else 0.0,
             "tokens": tracer.tokens, "llm_calls": tracer.llm_calls, "cost_usd": tracer.cost_usd,
-            "latency_ms": round(ms, 1), "explanation_source": source, "error": error,
+            "latency_ms": round(ms, 1), "explanation_source": source, "explanation": explanation, "error": error,
             "categories": categorize(tracer.events),
             "tool_errors": sum(e.kind == "tool_error" for e in tracer.events),
             "retries": sum(e.kind == "retry" for e in tracer.events),
