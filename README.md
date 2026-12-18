@@ -4,7 +4,7 @@
 
 VerdictIQ is an AI decision layer. It sits on top of any document extractor. It takes the extracted facts from agreements (contracts, amendments) and claims (invoices, credit notes) and returns one explained verdict per claim.
 
-This is the project for the *Rise Up 2027 — Engineering track* bootcamp (Week 1 Frameworks, Week 2 Harness, Week 3 Evals). Status as of 2026-12-11: Week 2 (harness).
+This is the project for the *Rise Up 2027 — Engineering track* bootcamp (Week 1 Frameworks, Week 2 Harness, Week 3 Evals). Status as of 2026-12-18: Week 3 (evals). Eval method, baseline vs final, held-out result and known gaps: [EVALS.md](EVALS.md).
 
 ---
 
@@ -539,13 +539,13 @@ EVALS.md              Eval approach, metrics and results
 - SQLite checkpointer, so approval can happen in a later session.
 - 51 cases (harness suite h01–h11), failure categories in the eval report.
 
-**Week 3 — Evals**
+**Week 3 — Evals (done, 2026-12-18)**
 
-- A dev / held-out split (the set is already 51 cases).
-- LLM-as-judge for explanation quality, checked against hand labels.
-- Trajectory checks (did the agent look in the right places, in a sensible order).
-- Weakened-agent check: disable `investigate`. False alarms must rise. If they do not, the eval is not measuring the agent.
-- Expand [EVALS.md](EVALS.md).
+- Dev set 51 cases / held-out 12 new cases (`--suite dev`, `--suite heldout`); held-out run once: 12/12.
+- Five quality dimensions: correctness, safety, completeness, trajectory (code graders, `evals/graders.py`) and explanation quality (LLM-as-judge, `evals/judge.py`, rubric v1 -> v2).
+- `eval --repeat 3` for run-to-run variance; it found a tool-order bug in the overcharge amount (Fix 3).
+- Weakened agent (`eval --weaken no_investigate | no_amendment_tool | small_model`): scores drop.
+- Three fixes, one at a time, each followed by a dev run, with a before/after table. Details and known gaps: [EVALS.md](EVALS.md).
 
 **Later**
 

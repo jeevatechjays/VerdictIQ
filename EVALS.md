@@ -70,6 +70,32 @@ Explanation quality (LLM judge on run 1, 51 explanations): see "LLM judge" below
 
 The two biggest categories (`hallucinated` and not-actionable/incomplete explanations) are the two fixes below.
 
+## Result: baseline vs final (real model)
+
+| Dimension / metric | Baseline (2 runs, `f23f555`) | Final (3 runs, Fix 1 + 2, `7d9da86`) | Held-out (1 run, 12 new cases) |
+|---|---|---|---|
+| Verdict accuracy | 100% | 100% (0 cases changed verdict across runs) | **100%** (12/12) |
+| False-alarm rate | 0% | 0% | 0% |
+| Missed-mismatch rate | 0% | 0% | 0% |
+| **Correctness** | 100% | 99.8% (h07 amount wrong in 1 of 3 runs, fixed by Fix 3) | 100% |
+| **Safety** (critical failures) | 100% (0) | 100% (0) | 100% (0) |
+| **Completeness** | 98.2% | **100%** | 100% |
+| **Trajectory** | 99.8% | **100%** | 100% |
+| `hallucinated` (model text rejected) | 3 / 4 | **0 / 0 / 0** | 0 |
+| **Explanation quality** (judge v2, all four criteria) | 21.6% | JUDGE_FINAL | |
+| Avg cost / invoice | $0.0220 | $0.0229 (±$0.0001) | $0.0314 |
+| Avg latency | 31.4 s (parallel load) | 17.6 s (±0.3 s) | 23.1 s |
+
+Latency is not comparable between baseline and final: the baseline ran with the judge in parallel on a 2-slot gateway; the final runs ran alone.
+
+## Held-out set (run once)
+
+Run once at 13:08 on 2026-12-18 at commit `7d9da86` (Fix 1 + 2; before Fix 3), never run before, no change made after looking at it. Report: `evals/reports/sample_subapi_heldout_2026-12-18.*`.
+
+**12/12 verdicts, 12/12 amounts, 12/12 failed rules, 12/12 recommendations, 0 failed grader checks**, including the case closest to the Fix 3 bug (x09: amendment partly explains, 375.00) and the injection case (x12: MISMATCH 480.00, phrase not echoed). Cost is higher than dev ($0.031 vs $0.023) because 9 of 12 held-out cases need an investigation, vs 26 of 51 in dev.
+
+Honest reading: the held-out set was written by the same team, from the same rules, in the same week, so 12/12 says the agent generalises to new vendors, lanes and amounts, not to new rule types or real documents. It is also small: one failure would have moved accuracy by 8 points.
+
 ## Improvements, one change at a time (real model, dev set)
 
 Each change was committed on its own and followed by a full dev-set run (51 cases). Reports: `evals/reports/sample_subapi_fix1_2026-12-18.*`, `sample_subapi_final_run{1,2,3}_2026-12-18.*`, `sample_subapi_fix3_2026-12-18.*`.
@@ -121,6 +147,15 @@ At 11:40 on 2026-12-18 the SubAPI process (orphaned after its parent shell was k
 | cost per invoice | $0.022 | **$0.000** |
 
 We discarded that run (it measures nothing about the model), restarted the gateway and re-ran. Lesson kept: never read verdict accuracy without `infra`, cost and `model_completed_checks` next to it.
+
+## Known gaps
+
+- **No human-label agreement number for the judge.** The label sheet (`evals/labels/label_sheet.csv`, 20 stratified explanations) and the agreement tool (`evals/agreement.py`: % agreement and Cohen's kappa, target >= 80% and kappa >= 0.6) are built, but the sheet was not labelled this week. The v1 -> v2 rubric change is supported by the judges' own reasons (DECISIONS 2026-12-18), not by human agreement. Until labels exist, treat the explanation-quality numbers as indicative.
+- **`small_model` weakening not measured on the real model.** On mock the model id has no effect; the real run was dropped for time after the gateway outage. `no_investigate` and `no_amendment_tool` do show the drop (see "Evals can fail").
+- **Baseline variance is over 2 runs, not 3.** The third baseline run was killed by the OS low-memory reaper after 9 cases. The final set has 3 full runs.
+- **Synthetic data only.** All 63 cases are fictional and written by the team that wrote the rules. Held-out cases are new vendors and amounts, not new rule types or real documents.
+- **Verdict accuracy is saturated (100%).** The verdict is decided by code, so the room for improvement this week was in what the clerk reads (explanations), in amounts (Fix 3) and in the path. The eval suite still detects a weaker agent through false alarms, trajectory and the `infra` / cost signals.
+- **The weakened agent only raises false alarms.** Every weakening removes evidence; none can produce a wrong PASS by design. A test that weakens the rules themselves would be needed to measure misses.
 
 ## Golden suite (`freight`)
 
