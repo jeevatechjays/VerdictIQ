@@ -118,3 +118,25 @@ def test_conclude_reason_too_long_rejected(ctx):
         ConcludeArgs(reason="x" * 201)
     err = validate_call("conclude", {"reason": "x" * 201}, ctx)
     assert isinstance(err, ToolError) and err.error_type == "invalid_args"
+
+
+H07 = Path(__file__).resolve().parent.parent / "data" / "cases" / "freight_harness" / "h07_amendment_partly_explains"
+
+
+@pytest.mark.parametrize("order", [("find_amendment", "find_credit_note"), ("find_credit_note", "find_amendment")])
+@pytest.mark.parametrize("rule_id", ["R1", "R8"])
+def test_remaining_overcharge_does_not_depend_on_tool_order(order, rule_id):
+    """Week 3 real run 3 (h07): credit note first, then amendment, gave 480.00 instead of 280.00.
+    Amendment A1 leaves 480.00 above the amended rate; credit note NWF-CN-0101 covers 200.00 -> 280.00."""
+    bundle = load_case(H07)
+    contract = bundle.contracts[0]
+    res = next(r for r in failed(run_rules(load_pack_by_id("freight_ratecard"), bundle, contract)) if r.rule_id == rule_id)
+    ctx = ToolContext(bundle=bundle, contract=contract, result=res, tolerance_pct=1.0,
+                      state={"remaining": res.difference or 0.0})
+    for name in order:
+        spec = TOOLS[name]
+        args = spec.args_model(line_id=res.line_id) if name == "find_amendment" else \
+            spec.args_model(invoice_number=bundle.invoice.invoice_number, line_id=res.line_id)
+        step = run_tool(spec, args, ctx)
+        assert step.outcome == "not_explained"
+    assert ctx.state["remaining"] == pytest.approx(280.0)

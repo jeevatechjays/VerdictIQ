@@ -96,16 +96,28 @@ def find_amendment(args: FindAmendmentArgs, ctx: ToolContext) -> InvestigationSt
     if amd and amd.note:
         step.untrusted = [amd.note]
     stale = f" Older amendment(s) {', '.join(eff.superseded)} are superseded." if eff.superseded else ""
+    # The gap left by the amendment is kept separately from any credit already found, so the result does not
+    # depend on the order the model calls the tools in (Week 3 real run 3, h07: credit-first gave 480, not 280).
+    credited = state.get("credited", 0.0)
     if line.rate <= rate * (1 + tol / 100):
         step.outcome = "explained"
         step.observation = (f"{eff.amendment_number} (effective {eff.effective_date}) sets {label} to {rate:.2f}; "
                             f"billed {line.rate:.2f} is within it.{stale}{future}")
-        state["remaining"] = 0.0
+        state["gap"], state["remaining"] = 0.0, 0.0
     else:
-        remaining = round((line.rate - rate) * line.quantity, 2)
-        state["remaining"] = remaining
-        step.observation = (f"{eff.amendment_number} (effective {eff.effective_date}) sets {label} to {rate:.2f} "
-                            f"but billed {line.rate:.2f} is higher; remaining overcharge {remaining:.2f}.{stale}{future}")
+        gap = round((line.rate - rate) * line.quantity, 2)
+        remaining = round(max(gap - credited, 0.0), 2)
+        state["gap"], state["remaining"] = gap, remaining
+        if credited and credited + 1.0 >= gap:
+            step.outcome = "explained"
+            step.observation = (f"{eff.amendment_number} (effective {eff.effective_date}) sets {label} to {rate:.2f}; "
+                                f"the {gap:.2f} above it is covered by credit notes of {credited:.2f}.{stale}{future}")
+            state["remaining"] = 0.0
+        else:
+            credit_txt = f" after credit notes of {credited:.2f}" if credited else ""
+            step.observation = (f"{eff.amendment_number} (effective {eff.effective_date}) sets {label} to {rate:.2f} "
+                                f"but billed {line.rate:.2f} is higher; remaining overcharge {remaining:.2f}"
+                                f"{credit_txt}.{stale}{future}")
     return step
 
 
@@ -116,7 +128,7 @@ def find_credit_note(args: FindCreditNoteArgs, ctx: ToolContext) -> Investigatio
              and company(c.vendor) == company(inv.vendor)
              and (c.line_id in (None, result.line_id))]
     step = _step(ctx, "find_credit_note")
-    needed = state.get("remaining", result.difference or 0.0)
+    needed = state.get("gap", result.difference or 0.0)  # gap before any credit (amendment-adjusted if known)
     if not notes:
         step.observation = f"No credit note references invoice {inv.invoice_number}."
         return step
@@ -125,6 +137,7 @@ def find_credit_note(args: FindCreditNoteArgs, ctx: ToolContext) -> Investigatio
                               text=f"{c.credit_note_number}: credit {c.amount:.2f} on {c.invoice_number}")
                      for c in notes]
     step.untrusted = [c.reason for c in notes if c.reason]
+    state["credited"] = credited
     if credited + 1.0 >= needed:
         step.outcome = "explained"
         step.observation = f"Credit note(s) total {credited:.2f} cover the overcharge {needed:.2f}."
