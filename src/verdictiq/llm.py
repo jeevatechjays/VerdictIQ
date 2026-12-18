@@ -95,6 +95,7 @@ class BaseLLM:
         self._pending_events: list[dict[str, Any]] = []
         self.faults: Faults = Faults()  # injected LLM faults (VERDICTIQ_FAULTS / --fault); empty by default
         self.budget: RunBudget | None = None
+        self.model_override: str | None = None  # set per run by run_case(weaken="small_model") only
 
     def reset_budget(self, budget: RunBudget | None = None) -> None:
         """Start a new run: zero the per-run call counter and use `budget` (if given) for every cap."""
@@ -181,7 +182,7 @@ class BaseLLM:
                       tracer: Tracer, context: dict[str, Any] | None = None, model: str | None = None) -> T:
         """One JSON call, validated with `schema`. One repair attempt if the JSON is invalid."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        model = model or self.settings.model
+        model = model or self.model_override or self.settings.model
         last_err = ""
         for attempt in (1, 2):
             self._check_budget(tracer, node, purpose)
@@ -352,7 +353,7 @@ class MockLLM(BaseLLM):
 
     def complete_json(self, **kw):  # type: ignore[override]
         kw["context"] = {**(kw.get("context") or {}), "purpose": kw["purpose"]}
-        kw["model"] = "mock"
+        kw["model"] = f"mock({self.model_override})" if self.model_override else "mock"  # weak model id is traced
         return super().complete_json(**kw)
 
 

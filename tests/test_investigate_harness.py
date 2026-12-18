@@ -157,8 +157,10 @@ def test_mock_policy_uses_declared_args(case):
     assert not any(e.kind == "tool_error" for e in tracer.events)
 
 
-# The 40 mock cases must keep their Week 1 verdicts: reuse the parametrised golden test.
-from tests.test_graph_mock import test_case_matches_expected as test_all_40_cases_unchanged_in_mock  # noqa: E402,F401
+# Every mock case must keep its expected verdict with the harness in place (shared check: conftest.py fixture).
+@pytest.mark.parametrize("case_dir", list(CASES.values()), ids=list(CASES))
+def test_all_cases_unchanged_in_mock(case_dir, check_case_matches_expected):
+    check_case_matches_expected(case_dir)
 
 
 def test_injection_in_amendment_number_is_detected(tmp_path):

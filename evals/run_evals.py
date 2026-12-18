@@ -26,7 +26,7 @@ from verdictiq.graph import run_case
 from verdictiq.llm import LLMUnavailable, make_llm
 from verdictiq.models import Verdict
 from verdictiq.rules.engine import load_pack_by_id
-from verdictiq.trace import Tracer
+from verdictiq.trace import Tracer, node_cost_markdown, node_costs, sum_node_costs
 
 REPORTS_DIR = REPO_ROOT / "evals" / "reports"
 INNOCENT = {Verdict.PASS, Verdict.PASS_EXPLAINED}
@@ -42,8 +42,9 @@ def _rel(path: Path) -> str:
 
 def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, cases: list[str] | None = None,
               console: Console | None = None, write_report: bool = True, suite: str = "all",
-              with_actions: bool = False) -> dict[str, Any]:
-    """with_actions=True runs every case with actions=True on a throwaway checkpointer and register. It never
+              with_actions: bool = False, weaken: str | None = None) -> dict[str, Any]:
+    """weaken: run a deliberately weakened agent (harness/weaken.py) to check the evals can fail; the report
+    header and filename carry the mode. with_actions=True runs every case with actions=True on a throwaway checkpointer and register. It never
     resumes, so nothing is ever approved; each row gains action / action_ok and the summary action_accuracy."""
     if with_actions:
         from verdictiq.actions.hold import Register
@@ -52,14 +53,16 @@ def run_evals(pack_id: str = "freight_ratecard", llm_mode: str | None = None, ca
             cp = open_checkpointer(Path(tmp) / "checkpoints.sqlite")
             try:
                 return _run_evals(pack_id, llm_mode, cases, console, write_report, suite,
-                                  {"actions": True, "checkpointer": cp, "register": Register(Path(tmp) / "register.jsonl")})
+                                  {"actions": True, "checkpointer": cp, "register": Register(Path(tmp) / "register.jsonl")},
+                                  weaken)
             finally:
                 cp.conn.close()
-    return _run_evals(pack_id, llm_mode, cases, console, write_report, suite, None)
+    return _run_evals(pack_id, llm_mode, cases, console, write_report, suite, None, weaken)
 
 
 def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, console: Console | None,
-               write_report: bool, suite: str, action_kw: dict[str, Any] | None) -> dict[str, Any]:
+               write_report: bool, suite: str, action_kw: dict[str, Any] | None,
+               weaken: str | None = None) -> dict[str, Any]:
     console = console or Console()
     settings = get_settings(llm_mode)
     llm = make_llm(settings)
@@ -76,7 +79,7 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
         tracer = Tracer(run_id=f"eval-{datetime.now():%Y%m%d-%H%M%S}-{case_dir.name}")
         t0 = time.perf_counter()
         try:
-            state = run_case(case_dir, pack, llm, tracer, **(action_kw or {}))
+            state = run_case(case_dir, pack, llm, tracer, weaken=weaken, **(action_kw or {}))
             actual, failed_rules, over, error = state["verdict"], state.get("failed_rules", []), state.get("overcharge", 0.0), None
             source = state.get("explanation_source")
             explanation = state.get("explanation", "")
@@ -110,6 +113,7 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
             "tool_errors": sum(e.kind == "tool_error" for e in tracer.events),
             "retries": sum(e.kind == "retry" for e in tracer.events),
             "trace": _rel(tracer.path) if tracer.path else None,
+            "node_costs": node_costs(tracer.events),
         })
         r = rows[-1]
         if action_kw:
@@ -122,7 +126,8 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
                       f"{'[green]ok[/green]' if r['verdict_ok'] else '[red]FAIL[/red]'}  {r['latency_ms']:.0f} ms  {r['tokens']} tok")
     summary = summarize(rows)
     report = {"pack": pack_id, "suite": suite, "llm": llm.name, "model": settings.model if llm.name != "mock" else "mock",
-              "timestamp": datetime.now().isoformat(timespec="seconds"), "summary": summary, "cases": rows}
+              "timestamp": datetime.now().isoformat(timespec="seconds"), "weaken": weaken,
+              "summary": summary, "node_costs": sum_node_costs([r["node_costs"] for r in rows]), "cases": rows}
     console.print(results_table(rows))
     console.print(summary_table(summary))
     if write_report:
@@ -238,11 +243,17 @@ def summary_table(s: dict[str, Any]) -> Table:
 def write_reports(report: dict[str, Any]) -> dict[str, str]:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stem = f"{datetime.now():%Y%m%d-%H%M%S}-{report['pack']}-{report.get('suite', 'all')}-{report['llm']}"
+    if report.get("weaken"):
+        stem += f"-weaken-{report['weaken']}"
     jpath, mpath = REPORTS_DIR / f"{stem}.json", REPORTS_DIR / f"{stem}.md"
     jpath.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     s = report["summary"]
     lines = [f"# Eval report — {report['pack']} ({report['llm']}, model {report['model']})", "",
-             f"Run at {report['timestamp']}. Suite: {report.get('suite', 'all')}.", "", "| metric | value |", "|---|---|"]
+             f"Run at {report['timestamp']}. Suite: {report.get('suite', 'all')}.", ""]
+    if report.get("weaken"):
+        lines += [f"**WEAKENED AGENT: `{report['weaken']}`** (deliberately degraded to check the evals can fail; "
+                  "not the real agent's score).", ""]
+    lines += ["| metric | value |", "|---|---|"]
     lines += [f"| {k} | {f'{v:.1%}' if v is not None and k.endswith(('accuracy', 'rate')) else v} |"
               for k, v in s.items() if k not in ("by_suite", "failure_categories", "dimensions", "check_failures")]
     lines += ["", "## Quality dimensions (code graders, evals/graders.py)", "", "| dimension | score |", "|---|---|"]
@@ -251,6 +262,8 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     lines += [f"| {c} | {n} |" for c, n in s.get("check_failures", {}).items()] or ["| none | 0 |"]
     lines += ["", "## Failure categories", "", "| category | runs |", "|---|---|"]
     lines += [f"| {c} | {s['failure_categories'].get(c, 0)} |" for c in CATEGORIES]
+    if report.get("node_costs"):
+        lines += ["", "## Per node (summed across cases)", "", *node_cost_markdown(report["node_costs"])]
     lines += ["", "## Per suite", "", "| suite | cases | verdict accuracy | failed-rules accuracy | "
               "overcharge accuracy | expected MISMATCH | expected innocent | errors |", "|---|---|---|---|---|---|---|---|"]
     lines += [f"| {name} | {m['cases']} | {m['verdict_accuracy']:.1%} | {m['failed_rules_accuracy']:.1%} | "

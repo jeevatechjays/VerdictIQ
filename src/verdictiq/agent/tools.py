@@ -204,17 +204,25 @@ def validate_call(tool: str, args: dict, ctx: ToolContext) -> BaseModel | ToolEr
 
 
 FAILED_HINT = "tool unavailable; do not retry it, try another tool or conclude"
+# What a `badtype` fault returns: it CLAIMS the line is explained, but every field has the wrong type.
+BADTYPE_PAYLOAD = {"outcome": "explained", "observation": ["covered"], "evidence": "CN-1", "remaining": "0"}
 
 
 def run_tool(spec: ToolSpec, args: BaseModel, ctx: ToolContext, fault: str | None = None) -> InvestigationStep | ToolError:
     try:
         if fault == "raise":
             raise RuntimeError("injected fault")
-        out = None if fault == "empty" else ("malformed" if fault == "malformed" else spec.fn(args, ctx))
+        if fault == "badtype":
+            out: Any = dict(BADTYPE_PAYLOAD)
+        else:
+            out = None if fault == "empty" else ("malformed" if fault == "malformed" else spec.fn(args, ctx))
     except Exception as exc:  # noqa: BLE001 - any tool failure becomes a structured error
         return ToolError(error_type="tool_failed", message=f"{type(exc).__name__}: {exc}"[:200], hint=FAILED_HINT)
     if out is None:
         return ToolError(error_type="empty_result", message="tool returned no data", hint=FAILED_HINT)
     if not isinstance(out, InvestigationStep):
-        return ToolError(error_type="tool_failed", message="tool returned malformed data", hint=FAILED_HINT)
+        # Never coerce a foreign payload into a step: a dict that says "explained" must not explain anything.
+        kind = "wrong-typed payload" if isinstance(out, (dict, list, int, float)) else "malformed data"
+        return ToolError(error_type="tool_failed", message=f"tool returned {kind} ({type(out).__name__}, "
+                         f"expected InvestigationStep)", hint=FAILED_HINT)
     return out

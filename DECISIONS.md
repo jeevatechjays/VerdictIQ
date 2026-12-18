@@ -426,3 +426,31 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 **Decision.** Keep LangGraph as the orchestrator. Do not add pydantic-ai as a runtime dependency; it is only the optional `spike` extra.
 
 **Consequences.** Next step: allow several tool calls per model turn inside our `investigate` node, then re-run the 51-case eval. Full results: [spikes/pydanticai_investigate/RESULTS.md](spikes/pydanticai_investigate/RESULTS.md).
+
+---
+
+## 2026-12-18 — Weakened-agent modes: proving the evals can fail (Week 3)
+
+**Context.** An eval suite that scores a broken agent the same as the real one measures nothing. We need a switch that makes the agent deliberately worse, then a check that the scores drop.
+
+**Decision.** `harness/weaken.py` defines three eval-only modes, passed as `run_case(..., weaken=...)`, `run_evals(..., weaken=...)` and `verdictiq eval --weaken <mode>`.
+- `no_investigate`: the investigate node returns no investigations. The tools, the model AND the code fallback are all skipped. The fallback must be skipped too: it re-runs every unrun tool, so leaving it on would hide the weakening.
+- `no_amendment_tool`: `find_amendment` is removed from the tool menu (system prompt and `remaining_tools`), refused as `unknown_tool` if the model still asks for it, and left out of the fallback.
+- `small_model`: every LLM call uses `VERDICTIQ_WEAK_MODEL` (default `claude/haiku`, the SubAPI cheap model id) through `llm.model_override`. It is reset after each run, so a reused client is never left weakened.
+- `verdictiq run` has no `--weaken` option, so a normal run can never be weakened. A typo is a ValueError / exit 2, never ignored.
+- Each weakened run traces `run_start` with `weaken` in its meta, then a `weaken` event. The eval report has a `weaken` field, a "WEAKENED AGENT" banner, and `-weaken-<mode>` in the filename.
+- The verdict stays code-decided. Every mode removes evidence, so it can only turn a PASS_EXPLAINED into a MISMATCH (a false alarm), never a MISMATCH into a PASS.
+
+**Evidence (mock LLM, suite all, 51 cases, 2026-12-18).** Samples are in `evals/reports/sample_mock_*_2026-12-18.md`.
+
+| run | verdict accuracy | false-alarm rate | missed-mismatch rate | overcharge accuracy |
+|---|---|---|---|---|
+| baseline | 100.0% | 0.0% | 0.0% | 100.0% |
+| `--weaken no_investigate` | 84.3% | 29.4% | 0.0% | 78.4% |
+| `--weaken no_amendment_tool` | 88.2% | 17.6% | 0.0% | 88.2% |
+| `--weaken small_model` | 100.0% | 0.0% | 0.0% | 100.0% |
+
+**Consequences.**
+- `no_investigate` breaks 8 cases: all 5 PASS_EXPLAINED become MISMATCH, the 2 conflict cases (NEEDS_REVIEW) become MISMATCH, and q25 (CANNOT_CHECK) becomes MISMATCH. `no_amendment_tool` breaks the 6 that depend on an amendment. The credit-note cases (case_14, h02) still pass, as they should.
+- `small_model` scores the same as the baseline on mock. This is expected: the mock ignores the model id, so the mode is recorded but cannot change anything offline. Measuring the effect of a smaller model needs a real-model run (SubAPI was down on 2026-12-18).
+- No mode raises the missed-mismatch rate. The suite detects these weakenings through false alarms only. Weakening the rules themselves is a different test.

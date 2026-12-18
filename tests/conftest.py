@@ -1,4 +1,8 @@
-"""Shared fixtures: a fake OpenAI-compatible HTTP server."""
+"""Shared fixtures: a fake OpenAI-compatible HTTP server, and the mock-mode expected-verdict check.
+
+Test files never import each other (`from tests.x import ...` fails without tests/__init__.py): anything shared
+lives here as a fixture.
+"""
 from __future__ import annotations
 
 import json
@@ -46,3 +50,26 @@ def fake_server():
     yield state
     srv.shutdown()
     srv.server_close()
+
+
+@pytest.fixture
+def check_case_matches_expected():
+    """Run one case in mock mode and assert verdict, failed rules, overcharge and explanation match expected.json."""
+    from verdictiq.adapters.facts_json import load_expected
+    from verdictiq.config import get_settings
+    from verdictiq.graph import run_case
+    from verdictiq.llm import MockLLM
+    from verdictiq.rules.engine import load_pack_by_id
+    from verdictiq.trace import Tracer
+
+    pack = load_pack_by_id("freight_ratecard")
+
+    def check(case_dir, **run_kw):
+        state = run_case(case_dir, pack, MockLLM(get_settings("mock")), Tracer(write=False), **run_kw)
+        exp = load_expected(case_dir)
+        assert state["verdict"] == exp.verdict
+        assert sorted(state["failed_rules"]) == sorted(exp.failed_rules)
+        assert state["overcharge"] == pytest.approx(exp.expected_overcharge, abs=1.0)
+        assert state["explanation"]
+        return state
+    return check

@@ -231,16 +231,25 @@ def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Option
              case: Optional[list[str]] = typer.Option(None, "--case", help="limit to these case ids"),
              suite: str = typer.Option("all", "--suite", help="golden, qa, harness, dev (= all: the tuning set) or heldout (run once, at the end)"),
              with_actions: bool = typer.Option(False, "--with-actions",
-                                               help="also score payment-hold proposals (never approves)")) -> None:
+                                               help="also score payment-hold proposals (never approves)"),
+             weaken: Optional[str] = typer.Option(None, "--weaken",
+                                                  help="eval-only weakened agent to check the evals can fail: "
+                                                       "no_investigate, no_amendment_tool or small_model")) -> None:
     """Run all cases, compare with expected.json, print metrics and write evals/reports/."""
     from evals.run_evals import run_evals
     if suite not in SUITES:
         _die(f"Unknown --suite '{suite}' (use golden, qa, harness, dev, heldout or all)")
     _check_pack(pack)
     _check_llm_mode(llm)
+    from .harness.weaken import WEAKEN_MODES
+    if weaken is not None and weaken not in WEAKEN_MODES:
+        _die(f"Unknown --weaken '{weaken}' (use {', '.join(WEAKEN_MODES)})")
     try:
         import inspect
-        if with_actions:
+        if weaken:
+            report = run_evals(pack, llm, cases=case, console=console, suite=suite, with_actions=with_actions,
+                               weaken=weaken)
+        elif with_actions:
             report = run_evals(pack, llm, cases=case, console=console, suite=suite, with_actions=True)
         elif "suite" in inspect.signature(run_evals).parameters:
             report = run_evals(pack, llm, cases=case, console=console, suite=suite)
