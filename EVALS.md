@@ -96,6 +96,20 @@ Investigation runs only on the 26 cases with an investigable failure, but takes 
 | LLM faults on the real path | `verdictiq run --case case_04 --no-action --fault "llm=timeout:1,http500:1"` (2026-12-18) | Injected timeout and HTTP 500 both retried on `investigate`; the gateway also returned 2 real HTTP 502s on `report`, both retried. Verdict MISMATCH, overcharge 623.04 (same as without faults), 21.0 s. |
 | Unexpected-type tool payload | `--fault "find_amendment=badtype"`, `tests/test_faults.py::test_unexpected_type_tool_payload_is_never_a_pass` | Wrong-typed payload becomes a `tool_failed` error, never a step; verdict NEEDS_REVIEW or MISMATCH, never PASS. |
 
+## Unplanned check: a gateway outage looks different from a healthy run
+
+At 11:40 on 2026-12-18 the SubAPI process (orphaned after its parent shell was killed by a low-memory reaper) kept answering `/health` but every model call returned HTTP 502. A full dev run went through in that state (`evals/reports/sample_subapi_gateway_outage_2026-12-18.*`). Verdict accuracy stayed 100% and false alarms 0%, because the code decides and the code fallback ran every check. **Verdict accuracy alone would have called this run healthy.** The other evals did not:
+
+| signal | healthy baseline | outage run |
+|---|---|---|
+| verdict accuracy | 100% | 100% |
+| failure category `infra` | 2 | **51** |
+| trajectory | 99.8% | **89.8%** (`model_completed_checks` failed on all 26 investigated cases) |
+| explanation source = model | 47-48 of 51 | **0** (all template) |
+| cost per invoice | $0.022 | **$0.000** |
+
+We discarded that run (it measures nothing about the model), restarted the gateway and re-ran. Lesson kept: never read verdict accuracy without `infra`, cost and `model_completed_checks` next to it.
+
 ## Golden suite (`freight`)
 
 15 seeded cases in `data/cases/freight/case_01` .. `case_15`.
