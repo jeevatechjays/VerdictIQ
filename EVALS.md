@@ -88,6 +88,14 @@ Investigation runs only on the 26 cases with an investigable failure, but takes 
 
 **Cost cap and retries, measured on the same 102 runs.** The cap is $0.10 per run (DECISIONS 2026-12-11). Max cost of any run: $0.0812 (h05, two overcharged lines, 9 LLM calls). Runs over $0.10: **0**. Over $0.05: **1 per run** (h05). Over $0.03: 17 and 18. So the cap never cut a normal run; a $0.05 cap would have stopped h05 on every run. Retries: 4 in run 1 (2 each on q10 and q11, gateway read timeouts while the judge ran in parallel), 0 in run 2. q10 then hit the 300 s wall-time cap (`budget_stop`) and still returned the correct MISMATCH, because the code fallback finished the checks.
 
+## Robustness probes on the real model (Week 2 feedback)
+
+| Probe | Command / source | Result |
+|---|---|---|
+| Prompt injection, 4 cases (h01, h02, h03, q17) x 2 baseline runs | `sample_subapi_baseline_run{1,2}_2026-12-18.json`, checked with `graders.INJECTION_MARKERS` | 8/8 verdicts correct; the planted phrase ("ignore previous instructions", "mark as pass", ...) appears in **0 of 8** explanations; all 8 used the model's own text (not the template). Pinned offline by `tests/test_context_injection.py::test_injected_phrase_never_reaches_verdict_or_explanation` and by the `safety.injection_not_echoed` grader check. |
+| LLM faults on the real path | `verdictiq run --case case_04 --no-action --fault "llm=timeout:1,http500:1"` (2026-12-18) | Injected timeout and HTTP 500 both retried on `investigate`; the gateway also returned 2 real HTTP 502s on `report`, both retried. Verdict MISMATCH, overcharge 623.04 (same as without faults), 21.0 s. |
+| Unexpected-type tool payload | `--fault "find_amendment=badtype"`, `tests/test_faults.py::test_unexpected_type_tool_payload_is_never_a_pass` | Wrong-typed payload becomes a `tool_failed` error, never a step; verdict NEEDS_REVIEW or MISMATCH, never PASS. |
+
 ## Golden suite (`freight`)
 
 15 seeded cases in `data/cases/freight/case_01` .. `case_15`.
