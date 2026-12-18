@@ -70,6 +70,24 @@ Explanation quality (LLM judge on run 1, 51 explanations): see "LLM judge" below
 
 The two biggest categories (`hallucinated` and not-actionable/incomplete explanations) are the two fixes below.
 
+## Cost per node (real model, baseline, 102 runs = 2 x 51)
+
+Summed over both baseline runs (`trace.node_costs`, also at the end of every eval report). Code-only nodes cost nothing; all spend is in the two LLM nodes.
+
+| node | calls | LLM calls | tool calls | tokens | cost $ | share of cost | time (s) |
+|---|---|---|---|---|---|---|---|
+| load_facts | 102 | 0 | 0 | 0 | 0.0000 | 0% | 1.0 |
+| connect | 102 | 0 | 0 | 0 | 0.0000 | 0% | 0.0 |
+| check_rules | 100 | 0 | 0 | 0 | 0.0000 | 0% | 0.2 |
+| verdict | 102 | 0 | 0 | 0 | 0.0000 | 0% | 0.0 |
+| report (explanation) | 102 | 101 | 0 | 165,123 | 0.7042 | 31% | 1,252 |
+| investigate | 52 | 171 | 134 | 449,628 | 1.5384 | 69% | 1,943 |
+| **total** | | **272** | **134** | **614,751** | **2.2426** | | |
+
+Investigation runs only on the 26 cases with an investigable failure, but takes 69% of the cost: 3.3 LLM calls per investigated case vs 1 per report. Cost per invoice is therefore driven by how many lines fail a price rule, not by invoice size.
+
+**Cost cap and retries, measured on the same 102 runs.** The cap is $0.10 per run (DECISIONS 2026-12-11). Max cost of any run: $0.0812 (h05, two overcharged lines, 9 LLM calls). Runs over $0.10: **0**. Over $0.05: **1 per run** (h05). Over $0.03: 17 and 18. So the cap never cut a normal run; a $0.05 cap would have stopped h05 on every run. Retries: 4 in run 1 (2 each on q10 and q11, gateway read timeouts while the judge ran in parallel), 0 in run 2. q10 then hit the 300 s wall-time cap (`budget_stop`) and still returned the correct MISMATCH, because the code fallback finished the checks.
+
 ## Golden suite (`freight`)
 
 15 seeded cases in `data/cases/freight/case_01` .. `case_15`.
