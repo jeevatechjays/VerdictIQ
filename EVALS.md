@@ -154,6 +154,23 @@ Investigation runs only on the 26 cases with an investigable failure, but takes 
 | LLM faults on the real path | `verdictiq run --case case_04 --no-action --fault "llm=timeout:1,http500:1"` (2026-12-18) | Injected timeout and HTTP 500 both retried on `investigate`; the gateway also returned 2 real HTTP 502s on `report`, both retried. Verdict MISMATCH, overcharge 623.04 (same as without faults), 21.0 s. |
 | Unexpected-type tool payload | `--fault "find_amendment=badtype"`, `tests/test_faults.py::test_unexpected_type_tool_payload_is_never_a_pass` | Wrong-typed payload becomes a `tool_failed` error, never a step; verdict NEEDS_REVIEW or MISMATCH, never PASS. |
 
+## Evals can fail: weakened agent
+
+A suite that scores a broken agent the same as the real one measures nothing. `verdictiq eval --weaken <mode>` makes the agent deliberately worse (eval-only; `run` has no such option; design in DECISIONS 2026-12-18). Real model, dev set, 2026-12-18, compared with the final agent (reports `sample_subapi_weaken_*_2026-12-18.*`):
+
+| Run | Verdict accuracy | False alarms | Overcharge accuracy | Correctness | Trajectory | Explanation quality (judge, all four) | Avg cost |
+|---|---|---|---|---|---|---|---|
+| Final agent | 100% | 0% | 99.3% | 99.8% | 100% | 66.7% | $0.0229 |
+| `no_investigate` (tools and code fallback off) | **84.3%** | **29.4%** | **78.4%** | **87.6%** | **61.8%** | | $0.0071 |
+| `no_amendment_tool` (mock) | **88.2%** | **17.6%** | **88.2%** | | **81.2%** | | |
+| `small_model` (Haiku via SubAPI) | 100% | 0% | 100% | 100% | 100% | **47.1%** (clear 90.2% -> 68.6%, right reason 80.4% -> 78.4%) | $0.0241* |
+
+\* Cost is a token-based estimate at one price table, so it does not reflect Haiku's lower price.
+
+- **Disabling a capability is caught by three independent signals**: verdicts (8 cases wrong: all 5 PASS_EXPLAINED and both conflicts become MISMATCH), the trajectory grader (`consulted_amendment_and_credit` and `model_completed_checks` fail on all 26 investigated cases) and cost (a third of normal, because nothing was investigated).
+- The trajectory grader itself first missed this: on the first weakened run it stayed at 100% because it only looked at investigations that existed. We fixed the grader (an investigable failed line with no investigation now fails the path checks, `855e3c5`) before measuring anything else. That is the reason to run the weakened agent at all.
+- **A smaller model does not move verdicts**, by design: the code decides every verdict and runs every check the model skips. Where a weaker model can show is the text the clerk reads, and the judge catches it: explanations that pass all four criteria fall from 66.7% to 47.1%, mostly on `clear` (longer, more jargon). So every weakening we tried moved at least one dimension, and no weakening produced a wrong PASS.
+
 ## Unplanned check: a gateway outage looks different from a healthy run
 
 At 11:40 on 2026-12-18 the SubAPI process (orphaned after its parent shell was killed by a low-memory reaper) kept answering `/health` but every model call returned HTTP 502. A full dev run went through in that state (`evals/reports/sample_subapi_gateway_outage_2026-12-18.*`). Verdict accuracy stayed 100% and false alarms 0%, because the code decides and the code fallback ran every check. **Verdict accuracy alone would have called this run healthy.** The other evals did not:
