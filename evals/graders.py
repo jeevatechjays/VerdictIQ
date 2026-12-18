@@ -188,6 +188,11 @@ def _trajectory(state: dict, events: list[TraceEvent]) -> dict:
             any(s.action == "conclude" for s in i.steps) or i.resolution in ("explained", "conflict")
             or any(e.kind == "decision" and e.name in ("fallback_completion", "fallback_fixed_order") for e in events)
             for i in invs)
+    # A price line that failed an investigable rule but was never investigated at all (e.g. the investigate step
+    # is disabled or crashed) must fail the path checks: no evidence was gathered before calling it an overcharge.
+    need = {r.line_id for r in _failed_results(state) if getattr(r, "investigable", False)}
+    if need - {i.line_id for i in invs}:
+        consulted, model_done, concluded = False, False, False
     return _score({
         # A failed line must be checked against BOTH amendments and credit notes before it is called an overcharge.
         "consulted_amendment_and_credit": consulted,

@@ -246,3 +246,14 @@ def test_conclude_step_counts():
     steps = [_step(1, "find_amendment"), _step(2, "find_credit_note"), _step(3, "conclude")]
     st = _good_state(investigations=[_inv(steps)])
     assert _checks(grade_case(st, EXP_MISMATCH, _ev(*GOOD_EVENTS)), "trajectory")["concluded_or_fallback"] is True
+
+
+def test_trajectory_fails_when_investigable_line_never_investigated():
+    """A disabled investigate step must show up in the path score, not only in verdict accuracy."""
+    from evals.graders import _trajectory
+    from verdictiq.models import RuleResult
+    rr = RuleResult(rule_id="R1", template="compare", description="rate", status="fail", line_id="L2", investigable=True)
+    out = _trajectory({"rule_results": [rr], "investigations": [], "failed_rules": ["R1"]}, [])
+    assert out["checks"]["consulted_amendment_and_credit"] is False
+    assert out["checks"]["model_completed_checks"] is False
+    assert out["score"] < 1.0
