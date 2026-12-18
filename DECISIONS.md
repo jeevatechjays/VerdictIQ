@@ -474,3 +474,21 @@ Reports: `evals/reports/sample_subapi_2026-12-04.md`, `evals/reports/sample_mock
 | all four | 3.9% | 21.6% |
 
 **Consequences.** `actionable` stays low under both rubrics: the explanation does not say what to do next (the next step lives only in the separate recommendation). That is a real agent weakness, not a judge artefact, and it is Fix 2 in EVALS.md. Agreement with the human labels decides which rubric is used for the final numbers.
+
+---
+
+## 2026-12-18 — Failure categories linked to fixes, with before/after counts (Week 2 feedback, Week 3 fixes)
+
+**Context.** Week 2 feedback: pair each top failure category with the code fix and a before/after count. Week 3 adds three fixes, each measured on the full real-model dev set (51 cases) before and after.
+
+| Category | Fix (commit) | Before | After | Source |
+|---|---|---|---|---|
+| `hallucinated`, "no potential overcharge pending review" on PASS | Guard allows that phrase on a PASS (Week 2, `tests/test_real_model_failures.py`) | 11 of 40 (Week 1 real run) | 0 of that phrase in 5 later real runs | EVALS "Golden cases from real-model failures"; baseline/final reports 2026-12-18 |
+| `hallucinated`, "The overcharge is 0.0" on PASS | Fix 1, `a6ff755`: guard allows a stated zero overcharge on a PASS | 3 and 4 (baseline runs 1, 2) | 1 (Fix 1 run), 0 / 0 / 0 (final runs) | `sample_subapi_baseline_run*`, `sample_subapi_fix1`, `sample_subapi_final_run*` |
+| completeness: failed rule not named / document not cited | Fix 2, `7d9da86`: explanation names rule id and line, cites the document number, ends with the code's next step | 3 failed checks per run (case_10, q22, case_14) | 0 in all 3 final runs | same |
+| explanation not actionable (judge) | Fix 2 | 31.4% actionable | 98.0% | `sample_judge_v2_baseline_run1`, `sample_judge_v2_final_run3` |
+| correctness: overcharge depends on tool order | Fix 3, `5870da8`: credit kept separately from the amendment gap | h07 480.00 vs 280.00 in 1 of 3 final runs | 280.00; unit test pins both orders | `sample_subapi_final_run3`, `sample_subapi_fix3` |
+| `gave_up_early` (model stops before checking both documents) | Week 2 code fallback completes every unrun tool | 0 in real runs (model always finished) | 0; `model_completed_checks` 100% in final runs | final runs; shows up only under `--weaken` or faults |
+| `infra` / `budget_stop` | Week 2 retries + wall-time cap | 2 / 1 (baseline run 1, gateway under parallel load) | 0 / 0 (final runs, no parallel load) | baseline / final reports |
+
+**Consequences.** Fix 1 is a phrase allowance and the model found one more wording after it (q01 in the Fix 3 run: "no overcharge (0.0) or potential overcharge pending review"). The next guard change should be structural, not another phrase. See EVALS "Improvements".
