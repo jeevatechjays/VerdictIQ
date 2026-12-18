@@ -102,3 +102,16 @@ def test_tool_failure_hint_not_empty(mode):
     from verdictiq.agent.tools import TOOLS, run_tool
     err = run_tool(TOOLS["find_amendment"], None, None, fault=mode)  # the fault fires before the tool body
     assert err.hint.strip()
+
+
+@pytest.mark.parametrize("case_name,tool", [("case_12", "find_amendment"), ("case_14", "find_credit_note")])
+def test_unexpected_type_tool_payload_is_never_a_pass(case_name, tool):
+    """Week 2 feedback: a tool that returns a wrong-typed payload (badtype fault) must end in a safe verdict."""
+    from verdictiq.rules.engine import load_pack_by_id
+    from verdictiq.trace import Tracer
+    case_dir = next(c for c in list_cases("freight_ratecard") if c.name == case_name)
+    tracer = Tracer(run_id=f"t-badtype-{case_name}")
+    state = run_case(case_dir, load_pack_by_id("freight_ratecard"), MockLLM(get_settings("mock")), tracer,
+                     faults=parse_faults(f"{tool}=badtype"))
+    assert state["verdict"] in (Verdict.NEEDS_REVIEW, Verdict.MISMATCH)
+    assert any(e.kind == "tool_error" for e in tracer.events)

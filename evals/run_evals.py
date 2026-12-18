@@ -263,8 +263,11 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     lines += [f"| {d} | {sc if d == 'critical_safety_failures' else f'{sc:.1%}'} |" for d, sc in s.get("dimensions", {}).items()]
     lines += ["", "## Failed checks", "", "| check | cases failed |", "|---|---|"]
     lines += [f"| {c} | {n} |" for c, n in s.get("check_failures", {}).items()] or ["| none | 0 |"]
-    lines += ["", "## Failure categories", "", "| category | runs |", "|---|---|"]
-    lines += [f"| {c} | {s['failure_categories'].get(c, 0)} |" for c in CATEGORIES]
+    lines += ["", "## Failure categories (pass/fail per category)", "",
+              "| category | runs | verdict still correct | verdict wrong |", "|---|---|---|---|"]
+    for c in CATEGORIES:
+        hit = [r for r in report["cases"] if c in r.get("categories", [])]
+        lines.append(f"| {c} | {len(hit)} | {sum(r['verdict_ok'] for r in hit)} | {sum(not r['verdict_ok'] for r in hit)} |")
     if report.get("node_costs"):
         lines += ["", "## Per node (summed across cases)", "", *node_cost_markdown(report["node_costs"])]
     lines += ["", "## Per suite", "", "| suite | cases | verdict accuracy | failed-rules accuracy | "

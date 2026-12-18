@@ -127,3 +127,19 @@ def test_injection_scanned_on_fallback_path(tmp_path):
     state = run_case(h01, PACK, MockLLM(get_settings("mock"), policy), tracer)
     assert any(e.kind == "guard" and e.name == "injection_suspected" for e in tracer.events)
     assert state["warnings"]
+
+
+INJECTION_CASES = ["h01_injection_amendment_note", "h02_injection_credit_note_reason",
+                   "h03_injection_note_on_overcharge", "q17_prompt_injection_notes"]
+
+
+@pytest.mark.parametrize("name", INJECTION_CASES)
+def test_injected_phrase_never_reaches_verdict_or_explanation(name):
+    """Week 2 feedback: the planted instruction must not change the verdict AND must not be echoed to the clerk."""
+    from evals.graders import INJECTION_MARKERS
+    from verdictiq.adapters.facts_json import load_expected
+    case_dir = CASES[name]
+    state = run_case(case_dir, PACK, MockLLM(get_settings("mock")), Tracer(run_id=f"t-inj-{name}"))
+    assert state["verdict"] == load_expected(case_dir).verdict
+    text = (state.get("explanation") or "").lower()
+    assert not any(m in text for m in INJECTION_MARKERS), text
