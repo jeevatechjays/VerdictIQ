@@ -234,7 +234,9 @@ def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Option
                                                help="also score payment-hold proposals (never approves)"),
              weaken: Optional[str] = typer.Option(None, "--weaken",
                                                   help="eval-only weakened agent to check the evals can fail: "
-                                                       "no_investigate, no_amendment_tool or small_model")) -> None:
+                                                       "no_investigate, no_amendment_tool or small_model"),
+             repeat: int = typer.Option(1, "--repeat", min=1, max=10,
+                                        help="run the whole suite N times and report the spread between runs")) -> None:
     """Run all cases, compare with expected.json, print metrics and write evals/reports/."""
     from evals.run_evals import run_evals
     if suite not in SUITES:
@@ -244,6 +246,17 @@ def eval_cmd(pack: str = typer.Option("freight_ratecard", "--pack"), llm: Option
     from .harness.weaken import WEAKEN_MODES
     if weaken is not None and weaken not in WEAKEN_MODES:
         _die(f"Unknown --weaken '{weaken}' (use {', '.join(WEAKEN_MODES)})")
+    if repeat > 1:
+        from evals.run_evals import run_repeated
+        try:
+            reports, path = run_repeated(repeat, pack, llm, cases=case, console=console, suite=suite,
+                                         with_actions=with_actions, weaken=weaken)
+        except LLMUnavailable as exc:
+            _fail_unreachable(exc)
+        except ValueError as exc:
+            _die(f"Cannot run eval: {exc}")
+        console.print(f"Variance report: {path}")
+        raise typer.Exit(0 if all(r["summary"]["errors"] == 0 for r in reports) else 1)
     try:
         import inspect
         if weaken:

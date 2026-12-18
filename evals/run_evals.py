@@ -278,6 +278,56 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     return {"json": str(jpath.relative_to(REPO_ROOT)), "md": str(mpath.relative_to(REPO_ROOT))}
 
 
+VARIANCE_KEYS = ("verdict_accuracy", "false_alarm_rate", "missed_mismatch_rate", "overcharge_accuracy",
+                 "avg_cost_usd", "avg_latency_ms")
+
+
+def run_repeated(n: int, pack_id: str = "freight_ratecard", llm_mode: str | None = None, **kw: Any) -> tuple[list[dict], str]:
+    """Run the same suite n times; write one markdown report with mean, min, max and stdev per metric and
+    per quality dimension, plus the cases whose verdict changed between runs (flaky cases)."""
+    reports = [run_evals(pack_id, llm_mode, **kw) for _ in range(n)]
+    return reports, write_variance_report(reports)
+
+
+def variance_rows(reports: list[dict]) -> list[tuple[str, float, float, float, float]]:
+    rows = []
+    def add(name: str, vals: list[float]) -> None:
+        rows.append((name, statistics.mean(vals), min(vals), max(vals), statistics.pstdev(vals)))
+    for k in VARIANCE_KEYS:
+        add(k, [float(r["summary"].get(k) or 0) for r in reports])
+    for d in DIMENSIONS:
+        add(f"dimension.{d}", [float(r["summary"].get("dimensions", {}).get(d, 0)) for r in reports])
+    return rows
+
+
+def flaky_cases(reports: list[dict]) -> dict[str, list[str]]:
+    seen: dict[str, list[str]] = {}
+    for r in reports:
+        for c in r["cases"]:
+            seen.setdefault(c["label"], []).append(c["actual"])
+    return {k: v for k, v in seen.items() if len(set(v)) > 1}
+
+
+def write_variance_report(reports: list[dict]) -> str:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    r0 = reports[0]
+    stem = f"{datetime.now():%Y%m%d-%H%M%S}-{r0['pack']}-{r0.get('suite', 'all')}-{r0['llm']}-x{len(reports)}"
+    if r0.get("weaken"):
+        stem += f"-weaken-{r0['weaken']}"
+    path = REPORTS_DIR / f"{stem}.md"
+    pct = lambda k, v: f"{v:.1%}" if ("accuracy" in k or "rate" in k or k.startswith("dimension")) else f"{v:.4f}" if "cost" in k else f"{v:.0f}"
+    lines = [f"# Run-to-run variance — {r0['pack']} ({r0['llm']}, model {r0['model']}), {len(reports)} runs", "",
+             f"Suite: {r0.get('suite', 'all')}." + (f" WEAKENED AGENT: {r0['weaken']}." if r0.get("weaken") else ""),
+             "Single reports: " + ", ".join(r.get("paths", {}).get("md", "-") for r in reports), "",
+             "| metric | mean | min | max | stdev |", "|---|---|---|---|---|"]
+    lines += [f"| {k} | {pct(k, m)} | {pct(k, lo)} | {pct(k, hi)} | {pct(k, sd)} |" for k, m, lo, hi, sd in variance_rows(reports)]
+    flaky = flaky_cases(reports)
+    lines += ["", f"## Cases whose verdict changed between runs ({len(flaky)})", ""]
+    lines += [f"- {k}: {' / '.join(v)}" for k, v in flaky.items()] or ["None: every case got the same verdict in every run."]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(path.relative_to(REPO_ROOT))
+
+
 if __name__ == "__main__":
     import sys
     run_evals(llm_mode=sys.argv[1] if len(sys.argv) > 1 else None)

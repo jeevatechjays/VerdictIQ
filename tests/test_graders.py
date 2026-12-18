@@ -257,3 +257,14 @@ def test_trajectory_fails_when_investigable_line_never_investigated():
     assert out["checks"]["consulted_amendment_and_credit"] is False
     assert out["checks"]["model_completed_checks"] is False
     assert out["score"] < 1.0
+
+
+def test_variance_and_flaky_cases():
+    from evals.run_evals import flaky_cases, variance_rows
+    def rep(acc, verdict):
+        return {"summary": {"verdict_accuracy": acc, "dimensions": {"correctness": acc}},
+                "cases": [{"label": "freight/case_04", "actual": verdict}]}
+    reports = [rep(1.0, "MISMATCH"), rep(0.5, "PASS")]
+    rows = {r[0]: r for r in variance_rows(reports)}
+    assert rows["verdict_accuracy"][1:4] == (0.75, 0.5, 1.0)
+    assert flaky_cases(reports) == {"freight/case_04": ["MISMATCH", "PASS"]}
