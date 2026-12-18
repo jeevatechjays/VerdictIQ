@@ -82,11 +82,29 @@ The two biggest categories (`hallucinated` and not-actionable/incomplete explana
 | **Completeness** | 98.2% | **100%** | 100% |
 | **Trajectory** | 99.8% | **100%** | 100% |
 | `hallucinated` (model text rejected) | 3 / 4 | **0 / 0 / 0** | 0 |
-| **Explanation quality** (judge v2, all four criteria) | 21.6% | JUDGE_FINAL | |
+| **Explanation quality** (judge v2, all four criteria) | 21.6% | **66.7%** (final run 3) | |
 | Avg cost / invoice | $0.0220 | $0.0229 (±$0.0001) | $0.0314 |
 | Avg latency | 31.4 s (parallel load) | 17.6 s (±0.3 s) | 23.1 s |
 
 Latency is not comparable between baseline and final: the baseline ran with the judge in parallel on a 2-slot gateway; the final runs ran alone.
+
+## LLM judge: explanation quality
+
+Rubric: `evals/judge.py` (`faithful`, `right_reason`, `actionable`, `clear`; pass = all four). v1 -> v2 is explained in DECISIONS 2026-12-18. Same rubric (v2) before and after:
+
+| criterion | baseline run 1 (v1) | baseline run 1 (v2) | final run 3 (v2) |
+|---|---|---|---|
+| faithful | 7.8% | 92.2% | 94.1% |
+| right_reason | 74.5% | 76.5% | 80.4% |
+| actionable | 27.5% | 31.4% | **98.0%** |
+| clear | 86.3% | 88.2% | 90.2% |
+| all four | 3.9% | 21.6% | **66.7%** |
+| judge cost (51 explanations) | $0.75 | $0.74 | $0.81 |
+
+Fix 2 moved `actionable` from 31% to 98%. What still fails, from the judge's own reasons on the final run:
+- `right_reason` (10): 8 are PASS cases where the explanation says "all checks passed" but not the subtle reason the case exists (billed 0.99% over but inside tolerance: case_06, q05, h10; vendor or lane spelling variants: q01, q02; zero/negative lines: q15; invoice on the contract end date: q16; tax off by 0.50: q18). The verdict is right; the clerk is not told why a near-miss is fine. 1 is h07 in the run hit by the Fix 3 bug (wrong remaining amount). 1 is q13 (two contracts).
+- `clear` (5): over 4 sentences and rule codes such as "R1" (q12, q22, q25, h01, h02). This is a cost of Fix 2, which asks for the rule id: the judge's `clear` rate still rose (88.2% -> 90.2%), but the next change would be "rule id in brackets after a plain description" and a hard 4-sentence limit.
+Agreement with human labels is not measured (see Known gaps).
 
 ## Held-out set (run once)
 
