@@ -245,6 +245,9 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     stem = f"{datetime.now():%Y%m%d-%H%M%S}-{report['pack']}-{report.get('suite', 'all')}-{report['llm']}"
     if report.get("weaken"):
         stem += f"-weaken-{report['weaken']}"
+    base, i = stem, 2
+    while (REPORTS_DIR / f"{stem}.json").exists() or (REPORTS_DIR / f"{stem}.md").exists():
+        stem, i = f"{base}-{i}", i + 1  # repeated runs inside one second must not overwrite each other
     jpath, mpath = REPORTS_DIR / f"{stem}.json", REPORTS_DIR / f"{stem}.md"
     jpath.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     s = report["summary"]
