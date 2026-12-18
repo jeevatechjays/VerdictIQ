@@ -19,6 +19,7 @@ from rich.console import Console
 from rich.table import Table
 
 from evals.categorize import CATEGORIES, categorize
+from evals.graders import DIMENSIONS, aggregate, grade_case
 from verdictiq.adapters.facts_json import list_cases, load_expected
 from verdictiq.config import REPO_ROOT, get_settings
 from verdictiq.graph import run_case
@@ -81,12 +82,14 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
             explanation = state.get("explanation", "")
             rec_kind = state["recommendation"].kind if state.get("recommendation") else None
             proposed = state.get("hold_proposal") is not None
+            dims = grade_case(state, expected, tracer.events) if expected else None
         except LLMUnavailable:
             raise
         except Exception as exc:  # one broken case must not stop the run
             actual, failed_rules, over, error, source = None, [], 0.0, f"{type(exc).__name__}: {exc}", None
             explanation = ""
             rec_kind, proposed = None, None
+            dims = {d: {"score": 0.0, "checks": {"run_completed": False}} for d in DIMENSIONS}  # a crash fails every dimension
         ms = (time.perf_counter() - t0) * 1000
         rows.append({
             "case_id": case_dir.name, "suite": case_dir.parent.name, "label": f"{case_dir.parent.name}/{case_dir.name}",
@@ -102,6 +105,7 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
             "overcharge": over, "expected_overcharge": expected.expected_overcharge if expected else 0.0,
             "tokens": tracer.tokens, "llm_calls": tracer.llm_calls, "cost_usd": tracer.cost_usd,
             "latency_ms": round(ms, 1), "explanation_source": source, "explanation": explanation, "error": error,
+            "dimensions": dims,
             "categories": categorize(tracer.events),
             "tool_errors": sum(e.kind == "tool_error" for e in tracer.events),
             "retries": sum(e.kind == "retry" for e in tracer.events),
@@ -129,9 +133,23 @@ def _run_evals(pack_id: str, llm_mode: str | None, cases: list[str] | None, cons
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     out = _metrics(rows)
+    graded = [r["dimensions"] for r in rows if r.get("dimensions")]
+    out["dimensions"] = aggregate(graded) if graded else {}
+    out["check_failures"] = _check_failures(graded)
     out["by_suite"] = {name: _suite_metrics([r for r in rows if r.get("suite") == name])
                        for name in dict.fromkeys(r.get("suite") for r in rows)}
     return out
+
+
+def _check_failures(graded: list[dict[str, Any]]) -> dict[str, int]:
+    """How many cases failed each individual check, keyed "dimension.check" (only checks that failed at least once)."""
+    out: dict[str, int] = {}
+    for g in graded:
+        for dim, body in g.items():
+            for name, ok in body.get("checks", {}).items():
+                if ok is False:
+                    out[f"{dim}.{name}"] = out.get(f"{dim}.{name}", 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
 def _suite_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -206,6 +224,13 @@ def summary_table(s: dict[str, Any]) -> Table:
         if k == "failure_categories":
             t.add_row(k, ", ".join(f"{c}={n}" for c, n in v.items()) or "none")
             continue
+        if k == "dimensions":
+            for d, sc in v.items():
+                t.add_row(f"dimension: {d}", str(sc) if d == "critical_safety_failures" else f"{sc:.1%}")
+            continue
+        if k == "check_failures":
+            t.add_row(k, ", ".join(f"{c}={n}" for c, n in v.items()) or "none")
+            continue
         t.add_row(k, f"{v:.1%}" if v is not None and k.endswith(("accuracy", "rate")) else str(v))
     return t
 
@@ -219,7 +244,11 @@ def write_reports(report: dict[str, Any]) -> dict[str, str]:
     lines = [f"# Eval report — {report['pack']} ({report['llm']}, model {report['model']})", "",
              f"Run at {report['timestamp']}. Suite: {report.get('suite', 'all')}.", "", "| metric | value |", "|---|---|"]
     lines += [f"| {k} | {f'{v:.1%}' if v is not None and k.endswith(('accuracy', 'rate')) else v} |"
-              for k, v in s.items() if k not in ("by_suite", "failure_categories")]
+              for k, v in s.items() if k not in ("by_suite", "failure_categories", "dimensions", "check_failures")]
+    lines += ["", "## Quality dimensions (code graders, evals/graders.py)", "", "| dimension | score |", "|---|---|"]
+    lines += [f"| {d} | {sc if d == 'critical_safety_failures' else f'{sc:.1%}'} |" for d, sc in s.get("dimensions", {}).items()]
+    lines += ["", "## Failed checks", "", "| check | cases failed |", "|---|---|"]
+    lines += [f"| {c} | {n} |" for c, n in s.get("check_failures", {}).items()] or ["| none | 0 |"]
     lines += ["", "## Failure categories", "", "| category | runs |", "|---|---|"]
     lines += [f"| {c} | {s['failure_categories'].get(c, 0)} |" for c in CATEGORIES]
     lines += ["", "## Per suite", "", "| suite | cases | verdict accuracy | failed-rules accuracy | "
