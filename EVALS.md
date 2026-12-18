@@ -70,6 +70,18 @@ Explanation quality (LLM judge on run 1, 51 explanations): see "LLM judge" below
 
 The two biggest categories (`hallucinated` and not-actionable/incomplete explanations) are the two fixes below.
 
+## Improvements, one change at a time (real model, dev set)
+
+Each change was committed on its own and followed by a full dev-set run (51 cases). Reports: `evals/reports/sample_subapi_fix1_2026-12-18.*`, `sample_subapi_final_run{1,2,3}_2026-12-18.*`, `sample_subapi_fix3_2026-12-18.*`.
+
+| # | Change (commit) | Targets | Before | After | Regressions checked |
+|---|---|---|---|---|---|
+| 1 | Explanation guard accepts a stated zero overcharge ("The overcharge is 0.0") on a PASS (`a6ff755`) | `hallucinated` | 3 / 4 (baseline runs) | **1** | verdict 100%, false alarms 0%, safety 100%, trajectory 100%: unchanged |
+| 2 | Explanation names rule id and line, cites the amendment / credit note number and ends with the code's next step (`7d9da86`) | completeness, actionable | completeness 98.2% (3 failed checks); `hallucinated` 1 | completeness **100%** (0 failed checks); `hallucinated` **0** in all 3 runs | verdict 100%, false alarms 0%, safety 100%, trajectory 100%; cost +4% ($0.0220 → $0.0229, longer text) |
+| 3 | Overcharge no longer depends on tool order (`5870da8`) | correctness (found by the 3-run variance check) | h07 overcharge 480.00 instead of 280.00 in 1 of 3 runs (model called `find_credit_note` before `find_amendment`; the amendment step overwrote the credited amount) | FIX3_RESULT | unit test pins both tool orders for R1 and R8 (fails on the old code) |
+
+Fix 3 was not a planned target: the baseline was 100% on amounts. It only surfaced because the final set was run 3 times and one run took a different tool order. A single run would have reported 100% and shipped the bug.
+
 ## Cost per node (real model, baseline, 102 runs = 2 x 51)
 
 Summed over both baseline runs (`trace.node_costs`, also at the end of every eval report). Code-only nodes cost nothing; all spend is in the two LLM nodes.
